@@ -1,6 +1,3 @@
-//! End-to-end coverage for the workspace file RPC surface over the real
-//! in-memory transport.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -512,14 +509,12 @@ async fn projectless_home_is_required_for_files_catalogs_and_terminal() {
 
     let temp = tempfile::tempdir().unwrap();
     let core = assemble(&temp.path().join("data"), "device-missing-home");
-    // A chat from before scratch folders runs in `~`, so it needs a home.
     core.workspace
         .create_chat("chat-missing-home", None, Some(&core.device_id), None, None)
         .unwrap();
     core.workspace
         .set_chat_cwd("chat-missing-home", "~")
         .unwrap();
-    // A new projectless chat's scratch folder lives under the data dir.
     core.workspace
         .create_chat("chat-scratch", None, Some(&core.device_id), None, None)
         .unwrap();
@@ -652,7 +647,6 @@ async fn write_rejects_changed_checkout_even_when_contents_match() {
         std::fs::read_to_string(worktree.join("README.md")).unwrap(),
         "hello\n"
     );
-    // Returning to the original checkout allows the preserved edit to be saved.
     core.workspace
         .set_chat_cwd("chat-files", repo.to_str().unwrap())
         .unwrap();
@@ -754,9 +748,36 @@ async fn workspace_mutations_validate_revision_and_publish_semantic_events() {
     let deleted = client.call(methods::DELETE_WORKSPACE_ENTRY, serde_json::json!({"chatId":"chat", "operationId":"delete", "expectedCheckoutId":checkout, "path":"src/read me.md", "expectedSourceRevision":moved["entry"]["mutationRevision"], "expectedKind":"file", "recursive":false})).await.unwrap();
     assert_eq!(deleted["status"], "applied");
     assert!(!repo.join("src/read me.md").exists());
+
+    assert!(page.mutation_capabilities.unwrap().create_entry);
+    let created = client.call(methods::CREATE_WORKSPACE_ENTRY, serde_json::json!({"chatId":"chat", "operationId":"create", "expectedCheckoutId":checkout, "path":"src/new.rs", "kind":"file"})).await.unwrap();
+    assert_eq!(created["status"], "applied");
+    assert_eq!(created["entry"]["path"], "src/new.rs");
+    assert_eq!(std::fs::read(repo.join("src/new.rs")).unwrap(), b"");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frame: WorkspaceFileChanges =
+                serde_json::from_value(watch.recv().await.unwrap()).unwrap();
+            if frame.changes.iter().any(|c| {
+                c.operation_id.as_deref() == Some("create") && c.path == "src/new.rs"
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let again = client.call(methods::CREATE_WORKSPACE_ENTRY, serde_json::json!({"chatId":"chat", "operationId":"create-again", "expectedCheckoutId":checkout, "path":"src/new.rs", "kind":"file"})).await.unwrap();
+    assert_eq!(again["status"], "rejected");
+    assert_eq!(again["reason"], "destinationExists");
+    let folder = client.call(methods::CREATE_WORKSPACE_ENTRY, serde_json::json!({"chatId":"chat", "operationId":"create-folder", "expectedCheckoutId":checkout, "path":"docs", "kind":"directory"})).await.unwrap();
+    assert_eq!(folder["status"], "applied");
+    assert!(repo.join("docs").is_dir());
+    let stale = client.call(methods::CREATE_WORKSPACE_ENTRY, serde_json::json!({"chatId":"chat", "operationId":"create-stale", "expectedCheckoutId":"wrong", "path":"x.rs", "kind":"file"})).await.unwrap();
+    assert_eq!(stale["reason"], "workspaceChanged");
+    assert!(!repo.join("x.rs").exists());
 }
 
-// Absolute reads take POSIX paths — the only shape a UI sends.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn absolute_paths_read_inside_normally_and_outside_read_only() {
@@ -782,8 +803,6 @@ async fn absolute_paths_read_inside_normally_and_outside_read_only() {
         .expect("chat");
     let client = zeron_rpc::memory_client(core.rpc_service());
 
-    // An absolute path inside the chat root reads like its relative
-    // equivalent — checkout-bound and editable.
     let inside_abs = std::fs::canonicalize(repo.join("README.md"))
         .unwrap()
         .to_string_lossy()
@@ -819,8 +838,6 @@ async fn absolute_paths_read_inside_normally_and_outside_read_only() {
         .expect("inside write");
     assert_eq!(written["status"], "written");
 
-    // The same file outside every root is a read-only host file with no
-    // checkout identity.
     let outside_abs = std::fs::canonicalize(outside.join("report.md"))
         .unwrap()
         .to_string_lossy()
@@ -842,8 +859,6 @@ async fn absolute_paths_read_inside_normally_and_outside_read_only() {
     );
     assert!(read.checkout_id.is_empty());
 
-    // Missing outside files report NotFound; directories report
-    // not-a-regular-file; images read like workspace images.
     let missing = outside.join("missing.md").to_string_lossy().into_owned();
     let error = client
         .call(
@@ -889,7 +904,6 @@ async fn absolute_paths_read_inside_normally_and_outside_read_only() {
     assert_eq!(image["mimeType"], "image/png");
     assert_eq!(image["done"], true);
 
-    // Writes and space targets keep rejecting absolute paths.
     assert!(
         client
             .call(

@@ -1,11 +1,7 @@
-//! Zeron's source-neutral theme domain model.
-//!
-//! Runtime code consumes complete [`ThemeVariant`] values. Import formats such
-//! as VS Code are deliberately isolated in [`vscode`], so a component never
-//! needs to understand a workbench color id or TextMate scope.
-
 mod builtins;
+pub mod catalog;
 mod library;
+pub mod luau_data;
 pub mod vscode;
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,11 +21,6 @@ fn custom_families() -> &'static RwLock<Vec<ThemeFamily>> {
     CUSTOM.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-/// Replace the process-wide custom portion of the runtime registry.
-///
-/// The UI calls this after loading or mutating the durable theme library. The
-/// returned registry remains source-neutral: renderers still see only resolved
-/// families and variants.
 pub fn replace_custom_families(families: Vec<ThemeFamily>) {
     *custom_families()
         .write()
@@ -60,8 +51,6 @@ pub enum SurfaceTreatment {
     Frosted,
 }
 
-/// The device-local policy applied to a theme variant's recommended surface
-/// treatment. This is deliberately independent from theme and accent choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SurfacePreference {
@@ -83,7 +72,6 @@ impl SurfacePreference {
     }
 }
 
-/// A color serialized as `#rrggbb` or `#rrggbbaa`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color {
     pub r: u8,
@@ -152,7 +140,6 @@ impl Color {
         }
     }
 
-    /// Move toward black or white until the requested contrast is met.
     pub fn ensure_contrast(self, background: Self, minimum: f32) -> Self {
         if self.contrast(background) >= minimum {
             return self;
@@ -481,8 +468,6 @@ pub struct ThemeVariant {
     pub family_id: String,
     pub name: String,
     pub appearance: Appearance,
-    /// The author's recommended treatment. Runtime applies the user's
-    /// [`SurfacePreference`] before components consume the variant.
     #[serde(alias = "surfaceTreatment")]
     pub recommended_surface_treatment: SurfaceTreatment,
     pub colors: ThemeColors,
@@ -523,7 +508,6 @@ impl ThemeRegistry {
         builtin_registry()
     }
 
-    /// Built-ins plus the currently installed custom families.
     pub fn active() -> Self {
         let mut families = Self::builtin().families.clone();
         families.extend(
@@ -624,9 +608,6 @@ impl ThemeRegistry {
                     ));
                 }
                 for (index, color) in variant.terminal.ansi.iter().enumerate() {
-                    // Slots 0 and 8 are structural black/dim colors. Every
-                    // chromatic normal and bright slot is expected to remain
-                    // distinguishable as terminal text.
                     if index % 8 == 0 {
                         continue;
                     }
@@ -667,8 +648,6 @@ pub enum ValidationSeverity {
     Error,
 }
 
-/// Whether a validation issue makes a theme structurally unsafe to install or
-/// describes a visual quality problem that the compiler/runtime can harden.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ValidationCategory {
@@ -720,7 +699,6 @@ impl ValidationIssue {
     }
 }
 
-/// Stable visual QA scenes every bundled variant must be reviewed against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VisualFixture {

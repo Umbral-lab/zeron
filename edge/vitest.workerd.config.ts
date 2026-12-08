@@ -2,8 +2,10 @@ import { generateKeyPairSync } from "node:crypto";
 import { kCurrentWorker } from "miniflare";
 import { defineConfig } from "vitest/config";
 import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { createAdminReviewFake } from "./test/workerd/admin-review-fake.ts";
 import { createBoatFake } from "./test/workerd/boat-fake.ts";
 import { createStripeFake } from "./test/workerd/stripe-fake.ts";
+import { createWorkOsFake } from "./test/workerd/workos-fake.ts";
 
 // Runtime-real test tier: runs inside actual workerd via
 // @cloudflare/vitest-pool-workers, against a real SQLite-backed Durable
@@ -24,12 +26,26 @@ import { createStripeFake } from "./test/workerd/stripe-fake.ts";
 // throwaway ES256 pair so runner JWTs are real.
 const runnerKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
 
-/** Boat and Stripe fakes behind Miniflare's one outbound service. */
+/** Boat, Stripe, WorkOS, and Admin PR Review (GitHub/OpenAI) fakes behind Miniflare's one outbound service. */
 const outbound = () => {
   const boat = createBoatFake();
   const stripe = createStripeFake();
-  return (request: Parameters<typeof boat>[0]) =>
-    new URL(request.url).hostname === "stripe.test" ? stripe(request) : boat(request);
+  const workos = createWorkOsFake();
+  const adminReview = createAdminReviewFake();
+  return (request: Parameters<typeof boat>[0]) => {
+    const host = new URL(request.url).hostname;
+    if (host === "stripe.test") return stripe(request);
+    if (host === "api.workos.com") return workos(request);
+    if (
+      host === "api.github.com" ||
+      host === "api.openai.com" ||
+      host === "chatgpt.com" ||
+      host === "auth.openai.com"
+    ) {
+      return adminReview(request);
+    }
+    return boat(request);
+  };
 };
 
 export default defineConfig({
@@ -38,7 +54,13 @@ export default defineConfig({
       main: "./test/workerd/fixture.ts",
       miniflare: {
         compatibilityDate: "2026-07-01",
-        r2Buckets: ["BLOBS", "RELEASES"],
+        compatibilityFlags: ["nodejs_compat"],
+        d1Databases: ["ERRORS_DB"],
+        r2Buckets: ["BLOBS", "RELEASES", "CARD_IMAGES"],
+        ratelimits: {
+          CARD_READS: { namespace_id: "1", simple: { limit: 60, period: 60 } },
+          ERROR_INGEST: { namespace_id: "2", simple: { limit: 60, period: 60 } }
+        },
         durableObjects: {
           DEVICE_ROOMS: { className: "DeviceRoom", useSQLite: true },
           TEST_LOG: { className: "TestLogRoom", useSQLite: true },
@@ -47,18 +69,19 @@ export default defineConfig({
           REGISTRY_ROOMS: { className: "RegistryRoom", useSQLite: true },
           CLOUD_ACCOUNTS: { className: "CloudAccount", useSQLite: true },
           CLOUD_INDEX: { className: "CloudIndex", useSQLite: true },
-          USER_DIRECTORY: { className: "UserDirectory", useSQLite: true }
+          USER_DIRECTORY: { className: "UserDirectory", useSQLite: true },
+          PR_REVIEWERS: { className: "PrReviewer", useSQLite: true }
         },
         workflows: {
           CLOUD_PROVISION: { name: "test-cloud-provision", className: "ProvisionWorkflow" },
           CLOUD_WAKE: { name: "test-cloud-wake", className: "WakeWorkflow" },
           CLOUD_SLEEP: { name: "test-cloud-sleep", className: "SleepWorkflow" },
-          CLOUD_DELETE: { name: "test-cloud-delete", className: "DeleteWorkflow" }
+          CLOUD_DELETE: { name: "test-cloud-delete", className: "DeleteWorkflow" },
+          ACCOUNT_PURGE: { name: "test-account-purge", className: "AccountPurgeWorkflow" }
         },
         serviceBindings: {
           VAULT: { name: kCurrentWorker, entrypoint: "VaultStub" }
         },
-        r2Buckets: ["BLOBS", "RELEASES"],
         bindings: {
           AUTH_MODE: "dev",
           WORKOS_CLIENT_ID: "test-only",
@@ -67,6 +90,7 @@ export default defineConfig({
           SANDBOX_PROVIDER: "boat",
           CLOUD_TTL_SECONDS: "7200",
           CLOUD_IDLE_MINUTES: "20",
+          CLOUD_WAKE_SLOW_SECONDS: "3",
           CLOUD_STARTING_CREDITS: "1000",
           STRIPE_SECRET_KEY: "sk_test_fake",
           STRIPE_WEBHOOK_SECRET: "whsec_test_fake",

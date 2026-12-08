@@ -34,7 +34,6 @@ pub enum CustomThemeSource {
     LinkedPackage {
         path: PathBuf,
     },
-    /// A native resolved-family file created by Zeron for direct editing.
     EditableFile {
         path: PathBuf,
     },
@@ -227,9 +226,33 @@ impl CustomThemeLibrary {
         Ok(entry_id)
     }
 
-    /// Reload a linked source. The existing compiled family is only replaced
-    /// after a complete successful compile, preserving the last known good
-    /// version on any source error.
+    pub fn install_made(&mut self, mut family: ThemeFamily) -> Result<String> {
+        if family.variants.is_empty() {
+            bail!("a theme needs at least one variant");
+        }
+        self.ensure_capacity_for(family.variants.len())?;
+        let entry_id = unique_id(&family.id, self.entries.iter().map(|entry| entry.id.as_str()));
+        if entry_id != family.id {
+            rekey_family(&mut family, &entry_id);
+        }
+        let errors = validation_errors(&family);
+        if !errors.is_empty() {
+            bail!("theme validation failed: {}", errors.join("; "));
+        }
+        let selected_variant_ids = family.variants.iter().map(|variant| variant.id.clone()).collect();
+        self.entries.push(CustomThemeEntry {
+            id: entry_id.clone(),
+            name: family.name.clone(),
+            source: CustomThemeSource::ImportedSnapshot { imported_from: None },
+            family,
+            reports: BTreeMap::new(),
+            selected_variant_ids,
+            status: CustomThemeStatus::Ready,
+        });
+        self.validate_capacity()?;
+        Ok(entry_id)
+    }
+
     pub fn reload(&mut self, id: &str) -> Result<()> {
         let entry = self
             .entries
@@ -378,9 +401,6 @@ impl CustomThemeLibrary {
         Ok(new_id)
     }
 
-    /// Duplicate a compiled family into a native, user-editable file. Reveal
-    /// opens that file in the system file manager; Reload validates it and
-    /// preserves the last known good family if an edit is invalid.
     pub fn duplicate_as_editable(&mut self, id: &str, data_dir: &Path) -> Result<String> {
         let original = self
             .entries
@@ -479,10 +499,6 @@ fn read_library_file(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
 }
 
-/// Replace `path` without relying on rename-over-existing semantics (which
-/// Windows does not provide). The backup also lets startup recover if the
-/// process stops between the two renames. Symlinks are not followed here: the
-/// managed data-dir path itself is replaced.
 fn replace_file_recoverably(path: &Path, contents: &[u8]) -> Result<()> {
     let temporary = path.with_extension("json.tmp");
     let backup = backup_path(path);
@@ -515,9 +531,6 @@ fn replace_file_recoverably(path: &Path, contents: &[u8]) -> Result<()> {
             )),
         };
     }
-    // The committed primary is authoritative. A stale backup is harmless and
-    // will be cleared before the next save; cleanup failure must not make the
-    // caller believe an already-committed replacement failed.
     let _ = fs::remove_file(&backup);
     Ok(())
 }

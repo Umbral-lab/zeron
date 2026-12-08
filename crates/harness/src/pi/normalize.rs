@@ -130,11 +130,19 @@ impl Normalizer {
                             path: string(args, "path").into(),
                             old_text: Some(cap(string(args, "oldText"), 65536)),
                             new_text: cap(string(args, "newText"), 65536),
+                            start_line: None,
+                            truncated: false,
+                            total_additions: None,
+                            total_deletions: None,
                         }),
                         "write" => Some(ToolDiff {
                             path: string(args, "path").into(),
                             old_text: None,
                             new_text: cap(string(args, "content"), 65536),
+                            start_line: None,
+                            truncated: false,
+                            total_additions: None,
+                            total_deletions: None,
                         }),
                         _ => None,
                     }
@@ -144,6 +152,9 @@ impl Normalizer {
                     is_error: frame["isError"].as_bool().unwrap_or(false),
                     output: output.map(|s| cap(&s, 16384)),
                     diff,
+                    preview_paths: Vec::new(),
+                    image_payloads: Vec::new(),
+                    exit_code: None,
                 });
             }
             "compaction_end" => {
@@ -154,8 +165,6 @@ impl Normalizer {
                     });
                 }
             }
-            // A throwing extension handler is the extension's failure, not
-            // the turn's: the model run goes on, so it is shown, not fatal.
             "extension_error" => {
                 events.push(AgentEvent::Error {
                     message: format!("Pi extension: {}", string(frame, "error")),

@@ -1,40 +1,28 @@
-//! zeron-rpc — the typed control plane (UiRpc / ControlRpc) over WebSocket + in-memory
-//! transports, plus the device-room relay transport ({s,k,to,from} frames — [`device_room`]).
-//!
-//! Framing: ndjson envelopes, one JSON object per WebSocket text message (or per line on
-//! byte transports), matching the shape of zeron's Effect RPC without the Effect runtime:
-//!
-//! - client → server: `{id, method, params}` to invoke, `{id, cancel: true}` to stop a stream;
-//! - server → client: `{id, ok}` / `{id, err}` for unary calls,
-//!   `{id, item}`* then `{id, done: true}` (or `{id, err}`) for streams.
-//!
-//! The server dispatches into an [`RpcService`]; the [`RpcClient`] offers `call` and
-//! `subscribe`. Both ends run over any pair of string channels, so the in-memory transport
-//! ([`memory_client`]) exercises the exact same code path as the WebSocket one.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
+mod caller;
 mod client;
 pub mod device_room;
+pub mod grants;
 pub mod ipc_auth;
 mod server;
 pub mod ssh;
 mod ws;
 
-pub use client::{RpcClient, RpcSubscription, connect_ipc, connect_ws};
+pub use caller::{Caller, caller, with_caller};
+pub use client::{RpcClient, RpcSubscription, connect_ipc, connect_ipc_as_agent, connect_ws};
 pub use device_room::{
-    DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, LinkCache, LinkCacheConfig,
+    CallerProof, CallerProofFn, DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig,
+    LinkCache, LinkCacheConfig, caller_proof_message,
     NudgeHandler, PeerLiveness, PeerLivenessProbe, StaticToken, TokenError, TokenSource,
     decode_device_frame, device_room_ws_url, encode_device_frame, is_liveness_probe,
 };
-pub use server::{serve_connection, serve_ws_listener};
+pub use server::{agent_service, serve_connection, serve_ws_listener, serve_ws_listener_scoped};
 
-/// RPC method names — single source of truth for both ends.
-/// Full surface: docs/research/feature-inventory.md §2.
 pub mod methods {
     pub const VOICE_CAPABILITIES_V2: &str = "VoiceCapabilitiesV2";
     pub const PREPARE_VOICE_V2: &str = "PrepareVoiceV2";
@@ -48,123 +36,85 @@ pub mod methods {
     pub const LIST_HARNESSES: &str = "ListHarnesses";
     pub const CANCEL_INSTALL: &str = "CancelInstall";
     pub const INSTALL_HARNESS: &str = "InstallHarness";
-    /// Flip a harness's enablement on the target device (Settings → Providers);
-    /// replies with the device's fresh `ListHarnesses` catalog.
+    pub const LIST_ACP_REGISTRY: &str = "ListAcpRegistry";
+    pub const ADD_ACP_AGENT: &str = "AddAcpAgent";
+    pub const REMOVE_ACP_AGENT: &str = "RemoveAcpAgent";
+    pub const GET_ACP_AGENT_ENV: &str = "GetAcpAgentEnv";
+    pub const SET_ACP_AGENT_ENV: &str = "SetAcpAgentEnv";
+    pub const GET_ACP_AGENT_SIGN_IN: &str = "GetAcpAgentSignIn";
+    pub const SIGN_OUT_ACP_AGENT: &str = "SignOutAcpAgent";
+    pub const SET_ACP_AGENT_KEY: &str = "SetAcpAgentKey";
+    pub const ADD_OWN_AGENT: &str = "AddOwnAgent";
     pub const GET_TITLE_SETTINGS: &str = "GetTitleSettings";
     pub const SET_TITLE_SETTINGS: &str = "SetTitleSettings";
-    /// Whether agents' commits on this device credit Zeron
-    /// (`{enabled, cloud}`; set with `{enabled}`).
     pub const GET_COMMIT_CREDIT: &str = "GetCommitCredit";
     pub const SET_COMMIT_CREDIT: &str = "SetCommitCredit";
-    /// Which providers on this device run without their own subagents
-    /// (`{switchable, off}`; set with `{harness, enabled}`).
     pub const GET_NATIVE_SUBAGENTS: &str = "GetNativeSubagents";
     pub const SET_NATIVE_SUBAGENTS: &str = "SetNativeSubagents";
+    pub const GET_CODE_MODE: &str = "GetCodeMode";
+    pub const SET_CODE_MODE: &str = "SetCodeMode";
+    pub const GET_ZERON_MCP_ONLY: &str = "GetZeronMcpOnly";
+    pub const SET_ZERON_MCP_ONLY: &str = "SetZeronMcpOnly";
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
     pub const LIST_MODELS: &str = "ListModels";
     pub const LIST_SKILLS: &str = "ListSkills";
     pub const LIST_COMMANDS: &str = "ListCommands";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
+    pub const WARM_START: &str = "WarmStart";
+    pub const WARM_STOP: &str = "WarmStop";
     pub const TAKE_PROJECT_ACTION_SETUP: &str = "TakeProjectActionSetup";
-    /// Peer-to-peer delivery fallback: the SENDER's engine forwards a queued
-    /// command entry (client-minted id and all) straight over the device-room
-    /// link when its chat2 rows can't reach the edge but the host's peer link
-    /// is alive. The host claims the id in its processed ledger before
-    /// executing, so the doc row arriving later dedupes to a no-op —
-    /// exactly-once by construction. Params `{chatId, entry}`.
     pub const RELAY_COMMAND: &str = "RelayCommand";
-    /// User-driven delivery retry for a chat with unadopted queued sends:
-    /// fresh chat2 socket, host nudge, drain pass, and a new delivery escort
-    /// per pending command. Params `{chatId}`; IPC-only.
     pub const RETRY_DELIVERY: &str = "RetryDelivery";
     pub const FORK_SIDE_CHAT: &str = "ForkSideChat";
     pub const WATCH_DOC_MESSAGES: &str = "WatchDocMessages";
-    /// Explicit user navigation, `{chatId}`. Prioritizes this device's sync
-    /// connection; automatic subscriptions and retries must not call it.
     pub const FOCUS_CHAT: &str = "FocusChat";
-    /// `{viewportId, focused}`: an app window gained or lost focus (desktop
-    /// banners hold back while one is focused). Focused viewports repeat it;
-    /// a report goes stale after 45 s.
     pub const SET_VIEWPORT_FOCUS: &str = "SetViewportFocus";
-    /// Messages typed while the agent was busy, held on the chat doc so every
-    /// device sees the same queue. `{ chatId }` → `{ items: QueuedMessage[] }`.
     pub const WATCH_QUEUE: &str = "WatchQueue";
-    /// Append to the queue. `{ chatId, text, attachments?, holdForTurnEnd? }` → `{ id }`.
     pub const QUEUE_MESSAGE: &str = "QueueMessage";
-    /// Retype a queued message; empty text deletes it.
-    /// `{ chatId, id, text }` → `{ changed }`.
     pub const UPDATE_QUEUED_MESSAGE: &str = "UpdateQueuedMessage";
-    /// Acquire a host-authoritative edit lease for one queued row.
     pub const BEGIN_QUEUED_MESSAGE_EDIT: &str = "BeginQueuedMessageEdit";
-    /// Renew an acquired queue edit lease.
     pub const RENEW_QUEUED_MESSAGE_EDIT: &str = "RenewQueuedMessageEdit";
-    /// Commit, cancel, discard, or explicitly release an acquired edit.
     pub const FINISH_QUEUED_MESSAGE_EDIT: &str = "FinishQueuedMessageEdit";
-    /// Reorder. `{ chatId, id, toIndex }` → `{ changed }`.
     pub const MOVE_QUEUED_MESSAGE: &str = "MoveQueuedMessage";
     pub const REMOVE_QUEUED_MESSAGE: &str = "RemoveQueuedMessage";
-    /// Interrupt whatever is running and send this one. `{ chatId, id }` → `{ sent }`.
     pub const SEND_QUEUED_MESSAGE_NOW: &str = "SendQueuedMessageNow";
-    /// Steer this row into the live turn without interrupting it.
-    /// `{ chatId, id }` → `{ sent }`.
     pub const STEER_QUEUED_MESSAGE_NOW: &str = "SteerQueuedMessageNow";
-    /// Nudge every open room client to verify liveness NOW (window focus,
-    /// app foregrounded). No params; IPC-only. Each room ignores the hint
-    /// unless it has been broadcast-quiet ≥30s, so this is cheap to spam.
     pub const PROBE_SYNC: &str = "ProbeSync";
-    /// Live sync introspection (`zeron sync` / debug surfaces): per-room
-    /// connection state, last pushed-frame/ack ages, rejoin/probe/resync
-    /// counters for the workspace room and every open chat doc. No params;
-    /// IPC-only.
     pub const SYNC_STATUS: &str = "SyncStatus";
-    /// Pushed edge-connectivity posture (`zeron_proto::Connectivity`):
-    /// current value first, then every change — the connection pill /
-    /// composer-honesty / queued-badge feed. No params; IPC-only.
     pub const WATCH_CONNECTIVITY: &str = "WatchConnectivity";
-    /// In-flight queued-attachment transfers (`zeron_proto::TransferProgress`
-    /// list): current set first, then a fresh snapshot per landed chunk —
-    /// the sending thumbnail's percent-ring feed. No params; IPC-only.
     pub const WATCH_TRANSFERS: &str = "WatchTransfers";
+    pub const WATCH_HELD_SENDS: &str = "WatchHeldSends";
+    pub const WATCH_WAITING_MESSAGES: &str = "WatchWaitingMessages";
+    pub const REMOVE_HELD_SEND: &str = "RemoveHeldSend";
     pub const WATCH_CHATS: &str = "WatchChats";
     pub const WATCH_SIDEBAR_PREFERENCES: &str = "WatchSidebarPreferences";
     pub const WATCH_DEVICES: &str = "WatchDevices";
     pub const WATCH_SESSIONS: &str = "WatchSessions";
-    /// Spaces registry (device+folder pairs) from the workspace doc.
     pub const WATCH_SPACES: &str = "WatchSpaces";
-    /// Entity mutations against the workspace doc (feature-inventory §2 DataRpc).
-    /// Params are tagged `{op: createChat|createSpace|renameSpace|deleteSpace|
-    /// renameChat|setChatArchived|deleteChat|renameDevice|markChatSeen, …}`.
     pub const MUTATE: &str = "Mutate";
-    /// This engine's identity → `{deviceId}` (IPC-only; never relay-forwarded —
-    /// the answer is about whichever engine you are directly connected to).
     pub const LOCAL_DEVICE: &str = "LocalDevice";
-    /// This engine runtime's fixed device and workspace identity.
     pub const ENGINE_INFO: &str = "EngineInfo";
-    /// Readiness barrier for the engine runtime. The call completes once stores
-    /// and journals are assembled, or fails with the assembly error.
+    pub const DEVICE_STATS: &str = "DeviceStats";
     pub const ENGINE_READY: &str = "EngineReady";
-    /// Ask a headless IPC owner to drain its runtime and exit successfully.
-    /// Headed IPC owners do not implement this method: closing another app's
-    /// engine behind its windows would leave that process unusable.
     pub const STOP_ENGINE: &str = "StopEngine";
-    /// Headless IPC only: stop starting work ahead of a Cloud sleep (the
-    /// edge runs `zeron quiesce` before stopping the machine). Replies
-    /// `{"quiesced":true}` or `{"quiesced":false,"busy":"<why>"}`.
+    pub const GET_BACKGROUND_SETTINGS: &str = "GetBackgroundSettings";
+    pub const SET_BACKGROUND_SETTINGS: &str = "SetBackgroundSettings";
+    pub const QUIT_CHECK: &str = "QuitCheck";
+    pub const APP_QUITTING: &str = "AppQuitting";
     pub const QUIESCE_FOR_SLEEP: &str = "QuiesceForSleep";
     pub const AUTH_STATUS: &str = "AuthStatus";
-    // AuthRpc mutations (feature-inventory §2 AuthRpc; IPC-only).
     pub const SIGN_IN: &str = "SignIn";
     pub const SIGN_IN_HEADLESS: &str = "SignInHeadless";
     pub const COMPLETE_SIGN_IN: &str = "CompleteSignIn";
     pub const SIGN_OUT: &str = "SignOut";
+    pub const ACCESS_TOKEN: &str = "AccessToken";
+    pub const STEP_UP: &str = "StepUp";
+    pub const DELETE_ACCOUNT: &str = "DeleteAccount";
     pub const LIST_ORGS: &str = "ListOrgs";
     pub const CREATE_ORG: &str = "CreateOrg";
     pub const SELECT_ORG: &str = "SelectOrg";
-    /// One-time local→synced profile import: what's importable (unary).
     pub const LOCAL_IMPORT_STATUS: &str = "LocalImportStatus";
-    /// One-time local→synced profile import: run it (stream of progress items).
     pub const IMPORT_LOCAL_WORKSPACE: &str = "ImportLocalWorkspace";
-    // Repos / worktrees / folders (ControlRpc, relay-forwardable).
     pub const LIST_REPOS: &str = "ListRepos";
     pub const ADD_REPO: &str = "AddRepo";
     pub const CLONE_REPO: &str = "CloneRepo";
@@ -172,204 +122,331 @@ pub mod methods {
     pub const LIST_BRANCHES: &str = "ListBranches";
     pub const LIST_REFS: &str = "ListRefs";
     pub const LIST_GIT_HISTORY: &str = "ListGitHistory";
-    /// Fuzzy commit-subject / SHA search over the complete public history.
     pub const SEARCH_GIT_HISTORY: &str = "SearchGitHistory";
-    /// Resolve hosted profile images for a page of Git commit authors.
     pub const RESOLVE_GIT_AVATARS: &str = "ResolveGitAvatars";
-    /// Update remote-tracking refs without changing HEAD, the index, or files.
     pub const FETCH_ALL: &str = "FetchAll";
     pub const SWITCH_REF: &str = "SwitchRef";
     pub const LIST_FOLDERS: &str = "ListFolders";
     pub const GET_WORKTREE_SETTINGS: &str = "GetWorktreeSettings";
     pub const SET_WORKTREE_SETTINGS: &str = "SetWorktreeSettings";
-    /// The device's browse roots: home plus mounted drives/volumes.
     pub const LIST_DRIVES: &str = "ListDrives";
-    /// Folders under the host's home by name (new-project picker).
     pub const SEARCH_HOME_FOLDERS: &str = "SearchHomeFolders";
-    /// The new-project picker closed: drop the host's home index if unpinned.
     pub const RELEASE_HOME_FOLDER_SEARCH: &str = "ReleaseHomeFolderSearch";
-    /// Fuzzy relative-path search rooted in a known chat or space checkout.
     pub const SEARCH_FILES: &str = "SearchFiles";
-    // Device-local workspace filesystem operations. All are relay-forwardable;
-    // WatchWorkspaceFiles is the only streaming method in this group.
     pub const LIST_WORKSPACE_DIRECTORY: &str = "ListWorkspaceDirectory";
     pub const SEARCH_WORKSPACE_FILES: &str = "SearchWorkspaceFiles";
-    /// Start or keep alive a workspace's search index (fire-and-forget warm).
     pub const WARM_WORKSPACE_SEARCH: &str = "WarmWorkspaceSearch";
-    /// Plain-text search over a workspace's file contents.
     pub const SEARCH_WORKSPACE_CONTENT: &str = "SearchWorkspaceContent";
     pub const READ_WORKSPACE_IMAGE: &str = "ReadWorkspaceImage";
     pub const READ_WORKSPACE_FILE: &str = "ReadWorkspaceFile";
     pub const MOVE_WORKSPACE_ENTRY: &str = "MoveWorkspaceEntry";
     pub const DELETE_WORKSPACE_ENTRY: &str = "DeleteWorkspaceEntry";
+    pub const CREATE_WORKSPACE_ENTRY: &str = "CreateWorkspaceEntry";
     pub const WRITE_WORKSPACE_FILE: &str = "WriteWorkspaceFile";
     pub const WATCH_WORKSPACE_FILES: &str = "WatchWorkspaceFiles";
     pub const CREATE_WORKTREE: &str = "CreateWorktree";
     pub const DELETE_WORKTREE: &str = "DeleteWorktree";
-    // Project Actions are private state on the device that owns the project.
     pub const LIST_PROJECT_ACTIONS: &str = "ListProjectActions";
     pub const UPSERT_PROJECT_ACTION: &str = "UpsertProjectAction";
     pub const DELETE_PROJECT_ACTION: &str = "DeleteProjectAction";
     pub const RUN_PROJECT_ACTION: &str = "RunProjectAction";
-    // Terminals (ControlRpc, relay-forwardable; SubscribeTerminal streams).
+    pub const STOP_BACKGROUND_TASK: &str = "StopBackgroundTask";
+    pub const READ_BACKGROUND_TASK_OUTPUT: &str = "ReadBackgroundTaskOutput";
+    pub const AWAIT_BACKGROUND: &str = "AwaitBackground";
+    pub const STOP_WAITING: &str = "StopWaiting";
+    pub const REGISTER_DELEGATED_TASK: &str = "RegisterDelegatedTask";
+    pub const NOTE_HANDED: &str = "NoteHanded";
+    pub const UPDATE_DELEGATED_TASK: &str = "UpdateDelegatedTask";
+    pub const LIST_DELEGATED_TASKS: &str = "ListDelegatedTasks";
+    pub const GET_ASYNC_DELEGATION: &str = "GetAsyncDelegation";
+    pub const SET_ASYNC_DELEGATION: &str = "SetAsyncDelegation";
+    pub const READ_TOOL_OUTPUT: &str = "ReadToolOutput";
     pub const OPEN_TERMINAL: &str = "OpenTerminal";
     pub const SUBSCRIBE_TERMINAL: &str = "SubscribeTerminal";
     pub const WRITE_TERMINAL: &str = "WriteTerminal";
     pub const RESIZE_TERMINAL: &str = "ResizeTerminal";
     pub const CLOSE_TERMINAL: &str = "CloseTerminal";
-    /// Checkout-diff stream for the target device's chats (DataRpc,
-    /// relay-forwardable — diffs are produced where the checkout lives).
+    pub const TERMINAL_STATUS: &str = "TerminalStatus";
+    pub const RUN_COMMAND: &str = "RunCommand";
+    pub const READ_COMMAND_OUTPUT: &str = "ReadCommandOutput";
+    pub const STOP_COMMAND: &str = "StopCommand";
+    pub const LIST_BACKGROUND_COMMANDS: &str = "ListBackgroundCommands";
+    pub const WATCH_BACKGROUND_COMMANDS: &str = "WatchBackgroundCommands";
     pub const WATCH_CHECKOUT_DIFFS: &str = "WatchCheckoutDiffs";
     pub const WATCH_WORKSPACE_GIT_STATUS: &str = "WatchWorkspaceGitStatus";
-    /// Current pull request for one checkout, resolved on the checkout's host device.
     pub const WATCH_CHECKOUT_CHANGE_REQUEST: &str = "WatchCheckoutChangeRequest";
-    /// One page of a repository's open pull requests (`filter`, `after`
-    /// cursor), with the total count.
     pub const LIST_CHANGE_REQUEST_PAGE: &str = "ListChangeRequestPage";
-    /// Resolve a selected checkout through local Git metadata only.
     pub const GET_CHANGE_REQUEST_REPOSITORY: &str = "GetChangeRequestRepository";
     pub const GET_CHANGE_REQUEST: &str = "GetChangeRequest";
     pub const POST_CHANGE_REQUEST_COMMENT: &str = "PostChangeRequestComment";
+    pub const POST_CHANGE_REQUEST_REVIEW_COMMENT: &str = "PostChangeRequestReviewComment";
+    pub const REPLY_CHANGE_REQUEST_THREAD: &str = "ReplyChangeRequestThread";
+    pub const RESOLVE_CHANGE_REQUEST_THREAD: &str = "ResolveChangeRequestThread";
     pub const GET_CHANGE_REQUEST_DIFF: &str = "GetChangeRequestDiff";
     pub const GET_CHECKOUT_DIFF: &str = "GetCheckoutDiff";
-    /// Permanently restore one chat-owned checkout to its current HEAD and
-    /// remove only its untracked, non-ignored paths.
     pub const DISCARD_WORKING_TREE: &str = "DiscardWorkingTree";
     pub const GET_CHECKOUT_FILE_DIFF_TEXT: &str = "GetCheckoutFileDiffText";
-    // Agent accounts (ControlRpc, relay-forwardable — CLI logins are per-device).
     pub const LIST_AGENT_ACCOUNTS: &str = "ListAgentAccounts";
     pub const ACTIVATE_AGENT_ACCOUNT: &str = "ActivateAgentAccount";
     pub const FORGET_AGENT_ACCOUNT: &str = "ForgetAgentAccount";
+    pub const ADD_AGENT_API_KEY: &str = "AddAgentApiKey";
+    pub const RENAME_AGENT_ACCOUNT: &str = "RenameAgentAccount";
     pub const START_AGENT_LOGIN: &str = "StartAgentLogin";
-    /// `{loginId, requesterDeviceId, path}`: replay a sign-in's browser
-    /// callback the requesting device caught on its own loopback (a phone
-    /// signing a computer's agent in). Answers `{status, location?}`.
     pub const RELAY_AGENT_LOGIN_CALLBACK: &str = "RelayAgentLoginCallback";
     pub const COMPLETE_AGENT_LOGIN: &str = "CompleteAgentLogin";
     pub const POLL_AGENT_LOGIN: &str = "PollAgentLogin";
     pub const CANCEL_AGENT_LOGIN: &str = "CancelAgentLogin";
-    // Uploads / attachments (ControlRpc, relay-forwardable — target the chat's host device).
+    pub const CONSUME_CODEX_RESET_CREDIT: &str = "ConsumeCodexResetCredit";
     pub const UPLOAD_CHUNK: &str = "UploadChunk";
     pub const UPLOAD_COMMIT: &str = "UploadCommit";
     pub const READ_ATTACHMENT_CHUNK: &str = "ReadAttachmentChunk";
-    /// One chunk of an image an agent's reply names in Markdown
-    /// (`![alt](path)`), read only from inside that chat's working folder.
     pub const READ_CHAT_IMAGE_CHUNK: &str = "ReadChatImageChunk";
-    /// Store an agent's HTML page and show it inline in that chat's live
-    /// turn (`show_visual`). Local only: the calling agent runs on this device.
     pub const PUBLISH_VISUAL: &str = "PublishVisual";
-    /// Store an image file an agent shows and fold it into that chat's live
-    /// turn as an image part (`show_image`). Local only, like `PublishVisual`.
     pub const PUBLISH_IMAGE: &str = "PublishImage";
-    /// Lazy full-tool-output fetch from the R2 sidecar by doc-resident ref
-    /// (chat2-sync A3). Edge-direct from any device — never relay-forwarded.
     pub const FETCH_TOOL_BLOB: &str = "FetchToolBlob";
-    // Updates (ControlRpc, relay-forwardable — a device reports/applies its own
-    // binary's update). Stream: current UpdateStatus, then every change.
     pub const UPDATE_STATUS: &str = "UpdateStatus";
-    /// Download + apply the newest release on the target device (symlink-managed
-    /// installs; the service restart is scheduled after the reply flushes).
     pub const APPLY_UPDATE: &str = "ApplyUpdate";
-    /// Device-local agent CLI update lifecycle. The stream emits the complete
-    /// ordered status list initially and after every transition.
     pub const WATCH_HARNESS_UPDATES: &str = "WatchHarnessUpdates";
     pub const CHECK_HARNESS_UPDATES: &str = "CheckHarnessUpdates";
     pub const APPLY_HARNESS_UPDATE: &str = "ApplyHarnessUpdate";
     pub const CANCEL_HARNESS_UPDATE: &str = "CancelHarnessUpdate";
     pub const DISMISS_HARNESS_UPDATE: &str = "DismissHarnessUpdate";
     pub const SET_HARNESS_UPDATE_POLICY: &str = "SetHarnessUpdatePolicy";
-    // Cloud (docs/design/cloud-device.md). IPC-only: the engine calls the
-    // edge's CloudAccount DO with the user's bearer; never routed by
-    // targetDeviceId.
-    /// The account: `{}` → `CloudStatus`.
     pub const CLOUD_STATUS: &str = "CloudStatus";
-    /// Turn Cloud on (instant: mints the logical Cloud device; sandboxes are
-    /// per session). `{}` → `CloudStatus`.
     pub const CLOUD_ENABLE: &str = "CloudEnable";
-    /// Turn Cloud off: deletes every session sandbox (final usage captured
-    /// first), revokes their vault enrollments, and removes the logical
-    /// device. `{}` → `CloudStatus` (`Deleting`, then `Off`).
     pub const CLOUD_DELETE: &str = "CloudDelete";
-    /// `{}` → `CloudSessions`.
     pub const CLOUD_SESSIONS: &str = "CloudSessions";
-    /// `{chatId}` → `CloudSession`. Wake/sleep one session's sandbox; sending
-    /// to a sleeping session wakes it on its own (the host nudge).
+    pub const CLOUD_SET_MACHINE: &str = "CloudSetMachine";
+    pub const CLOUD_SET_REACH: &str = "CloudSetReach";
+    pub const CLOUD_SESSION_SET_REACH: &str = "CloudSessionSetReach";
     pub const CLOUD_SESSION_WAKE: &str = "CloudSessionWake";
     pub const CLOUD_SESSION_SLEEP: &str = "CloudSessionSleep";
-    /// `{chatId}` → `CloudSession` (`Deleting`). Deletes the sandbox and
-    /// anything uncommitted in it; the transcript stays.
+    pub const CLOUD_SESSION_RETRY: &str = "CloudSessionRetry";
     pub const CLOUD_SESSION_DELETE: &str = "CloudSessionDelete";
-    /// The signed-in user's Cloud credits — balance, and use per UTC day
-    /// (reconciled against the sandbox provider's own meter):
-    /// `{from?: "YYYY-MM-DD", to?: "YYYY-MM-DD"}` (default: the last 30 days)
-    /// → `CloudUsage`.
     pub const CLOUD_USAGE: &str = "CloudUsage";
-    /// The signed-in user's plan and credits, and what can be bought:
-    /// `{}` → `BillingStatus`.
     pub const BILLING_STATUS: &str = "BillingStatus";
-    /// A Stripe Checkout page: `{kind: "subscription", plan}` or
-    /// `{kind: "credits", packs}` → `BillingLink`.
     pub const BILLING_CHECKOUT: &str = "BillingCheckout";
-    /// The Stripe Billing Portal (change plan, payment method, invoices,
-    /// cancel): `{}` → `BillingLink`.
     pub const BILLING_PORTAL: &str = "BillingPortal";
-    // Credential vault (IPC-only; the edge forwards to the vault Worker).
-    /// `{}` → `VaultStatus`.
     pub const VAULT_STATUS: &str = "VaultStatus";
-    /// Sign in to Codex on THIS device (`codex login` into a throwaway
-    /// CODEX_HOME, shredded afterwards) and upload the result to the vault;
-    /// the device's own Codex login and account slots are untouched.
-    ///
-    /// Returns as soon as the sign-in page is known, in the same shape as
-    /// `StartAgentLogin`: `{authorizedDevices}` →
-    /// `AgentLoginStart {loginId, url, mode: "browser", callbackPort?}`.
-    /// The caller opens `url` in the browser, then drives the flow with the
-    /// existing account-login methods on this same engine (NO
-    /// `targetDeviceId`): `PollAgentLogin {loginId}` → `AgentLoginPoll`
-    /// (`pending` — may carry a late `url`; `done` once the vault holds the
-    /// credential; `error` + `message`, e.g. the vault's refusal) and
-    /// `CancelAgentLogin {loginId}`. After `done`, refresh with `VaultStatus`.
-    /// The flow gives up after 15 minutes. Fails up front (no browser) when
-    /// the account can't use Cloud.
     pub const VAULT_CONNECT_CODEX: &str = "VaultConnectCodex";
-    /// Sign in to Claude on THIS device through Claude's own OAuth flow
-    /// (PKCE, loopback callback) in capture-only mode — the `claudeAiOauth`
-    /// tokens go straight to the vault, never into this device's live Claude
-    /// login, Keychain or an account slot, so the vault stays the only
-    /// refresher: `{authorizedDevices}` → `AgentLoginStart`, driven exactly
-    /// like `VaultConnectCodex` (`PollAgentLogin` / `CancelAgentLogin`). When
-    /// no loopback port can be bound the start comes back with
-    /// `mode: "paste-code"`: finish it with `CompleteAgentLogin {loginId,
-    /// code}` (its reply is this device's unchanged `AgentAccountsSnapshot`;
-    /// the upload has happened once it returns), then `VaultStatus`.
     pub const VAULT_CONNECT_CLAUDE: &str = "VaultConnectClaude";
-    /// `{provider: "anthropic-key"|"openai-key", key, authorizedDevices}` →
-    /// `VaultStatus`.
     pub const VAULT_PUT_API_KEY: &str = "VaultPutApiKey";
-    /// `{provider, authorizedDevices}` → `VaultStatus`.
     pub const VAULT_AUTHORIZE: &str = "VaultAuthorize";
-    /// `{provider}` → `VaultStatus`.
     pub const VAULT_DISCONNECT: &str = "VaultDisconnect";
-    /// `{deviceId}` → `VaultStatus`.
     pub const VAULT_REVOKE_DEVICE: &str = "VaultRevokeDevice";
-    /// `{authorizedDevices}` → `GithubDeviceFlow`.
     pub const GITHUB_CONNECT_START: &str = "GithubConnectStart";
-    /// `{flowId}` → `GithubConnectProgress`.
     pub const GITHUB_CONNECT_POLL: &str = "GithubConnectPoll";
-    /// Repositories the account's vault-held GitHub connection can see,
-    /// newest push first: `{query?}` → `{repos: GithubRepo[]}`. Answered via
-    /// the edge (the vault calls GitHub; the token never leaves it), so any
-    /// signed-in device can list them; a Cloud session device answers with
-    /// its own grant. Fails with a `github_not_connected:`-prefixed message
-    /// when GitHub isn't connected.
+    pub const GITHUB_ACCOUNTS: &str = "GithubAccounts";
+    pub const GITHUB_ACCOUNT_FORGET: &str = "GithubAccountForget";
+    pub const GITHUB_ACCOUNT_ACTIVATE: &str = "GithubAccountActivate";
     pub const LIST_GITHUB_REPOS: &str = "ListGithubRepos";
-    /// `{repo, defaultBranch?}` → `RepoRef[]`: the branches a Cloud session
-    /// of `repo` (`owner/name`) can start from, through the user's GitHub
-    /// connection (the vault calls GitHub), the default first.
     pub const LIST_CLOUD_BRANCHES: &str = "ListCloudBranches";
+
+    pub const LIST_PLUGINS: &str = "ListPlugins";
+    pub const WATCH_PLUGINS: &str = "WatchPlugins";
+    pub const DECIDE_PLUGIN: &str = "DecidePlugin";
+    pub const REVIEW_PLUGIN: &str = "ReviewPlugin";
+    pub const SET_PLUGIN_OFF: &str = "SetPluginOff";
+    pub const REMOVE_PLUGIN: &str = "RemovePlugin";
+    pub const NEW_PLUGIN: &str = "NewPlugin";
+    pub const SIGN_PLUGIN: &str = "SignPlugin";
+    pub const VERIFY_PLUGIN: &str = "VerifyPlugin";
+    pub const LIST_PLUGIN_TOOLS: &str = "ListPluginTools";
+    pub const WATCH_PLUGIN_TOOLS: &str = "WatchPluginTools";
+    pub const CALL_PLUGIN_TOOL: &str = "CallPluginTool";
+    pub const SERVE_PLUGIN_TOOLS: &str = "ServePluginTools";
+    pub const PLUGIN_TOOL_RESULT: &str = "PluginToolResult";
+    pub const PLUGIN_SEND: &str = "PluginSend";
+    pub const PLUGIN_DELIVER: &str = "PluginDeliver";
+    pub const CALL_PLUGIN_SERVICE: &str = "CallPluginService";
+    pub const SERVE_PLUGIN_CALL: &str = "ServePluginCall";
+    pub const PLUGIN_AGENTS: &str = "PluginAgents";
+    pub const SERVE_PLUGIN_AGENTS: &str = "ServePluginAgents";
+    pub const WATCH_PLUGIN_CHANNEL: &str = "WatchPluginChannel";
+    pub const PLUGIN_SIGNING_KEY: &str = "PluginSigningKey";
+    pub const CHECK_PLUGIN_KEY: &str = "CheckPluginKey";
+    pub const LIST_TEMPLATES: &str = "ListTemplates";
+    pub const CREATE_TEMPLATE: &str = "CreateTemplate";
+    pub const USE_TEMPLATE: &str = "UseTemplate";
+    pub const TEMPLATE_STATUS: &str = "TemplateStatus";
+    pub const DELETE_TEMPLATE: &str = "DeleteTemplate";
+    pub const EXPORT_TEMPLATE: &str = "ExportTemplate";
+    pub const IMPORT_TEMPLATE: &str = "ImportTemplate";
+    pub const DECIDE_TEMPLATE: &str = "DecideTemplate";
+    pub const REVIEW_TEMPLATE: &str = "ReviewTemplate";
+    pub const CHECK_TEMPLATE_UPDATES: &str = "CheckTemplateUpdates";
+    pub const UPDATE_TEMPLATE: &str = "UpdateTemplate";
+    pub const DESCRIBE_APP: &str = "DescribeApp";
+    pub const LIST_THEMES: &str = "ListThemes";
+    pub const GET_THEME: &str = "GetTheme";
+    pub const CREATE_THEME: &str = "CreateTheme";
+    pub const UPDATE_THEME: &str = "UpdateTheme";
+    pub const DELETE_THEME: &str = "DeleteTheme";
+    pub const USE_THEME: &str = "UseTheme";
+    pub const WATCH_THEMES: &str = "WatchThemes";
+    pub const DESCRIBE_ELEMENTS: &str = "DescribeElements";
+    pub const PLUGIN_STATUS: &str = "PluginStatus";
+    pub const SET_BUILTIN_PLUGINS: &str = "SetBuiltinPlugins";
+    pub const INSTALL_PLUGIN: &str = "InstallPlugin";
+    pub const STAGE_PLUGIN_PACKAGE: &str = "StagePluginPackage";
+    pub const CHECK_PLUGIN_UPDATES: &str = "CheckPluginUpdates";
+    pub const UPDATE_PLUGIN: &str = "UpdatePlugin";
+    pub const EXPORT_PLUGIN: &str = "ExportPlugin";
+    pub const POST_NOTIFICATION: &str = "PostNotification";
+
+    pub const WATCH_MCP_SERVERS: &str = "WatchMcpServers";
+    pub const LIST_MCP_SERVERS: &str = "ListMcpServers";
+    pub const UPSERT_MCP_SERVER: &str = "UpsertMcpServer";
+    pub const SET_MCP_SERVER_ENABLED: &str = "SetMcpServerEnabled";
+    pub const DELETE_MCP_SERVER: &str = "DeleteMcpServer";
+    pub const START_MCP_AUTH: &str = "StartMcpAuth";
+    pub const REQUEST_MCP_CHANGE: &str = "RequestMcpChange";
+    pub const GET_MCP_REQUEST: &str = "GetMcpRequest";
+    pub const RESOLVE_MCP_REQUEST: &str = "ResolveMcpRequest";
+    pub const POLL_MCP_AUTH: &str = "PollMcpAuth";
+    pub const CANCEL_MCP_AUTH: &str = "CancelMcpAuth";
+    pub const DISCONNECT_MCP_AUTH: &str = "DisconnectMcpAuth";
+    pub const REFRESH_MCP_SERVERS: &str = "RefreshMcpServers";
 }
 
-/// Stable capability error codes transported without provider stderr.
+pub fn local_only(method: &str) -> bool {
+    matches!(
+        method,
+        methods::ACCESS_TOKEN
+            | methods::STEP_UP
+            | methods::GET_BACKGROUND_SETTINGS
+            | methods::SET_BACKGROUND_SETTINGS
+            | methods::QUIT_CHECK
+            | methods::APP_QUITTING
+            | methods::DELETE_ACCOUNT
+            | methods::REVIEW_TEMPLATE
+            | methods::NEW_PLUGIN
+            | methods::SIGN_PLUGIN
+            | methods::VERIFY_PLUGIN
+            | methods::LIST_PLUGIN_TOOLS
+            | methods::WATCH_PLUGIN_TOOLS
+            | methods::CALL_PLUGIN_TOOL
+            | methods::SERVE_PLUGIN_TOOLS
+            | methods::PLUGIN_TOOL_RESULT
+            | methods::PLUGIN_SEND
+            | methods::CALL_PLUGIN_SERVICE
+            | methods::PLUGIN_AGENTS
+            | methods::WATCH_PLUGIN_CHANNEL
+            | methods::PLUGIN_SIGNING_KEY
+            | methods::LIST_TEMPLATES
+            | methods::CREATE_TEMPLATE
+            | methods::USE_TEMPLATE
+            | methods::TEMPLATE_STATUS
+            | methods::DELETE_TEMPLATE
+            | methods::EXPORT_TEMPLATE
+            | methods::IMPORT_TEMPLATE
+            | methods::DECIDE_TEMPLATE
+            | methods::CHECK_TEMPLATE_UPDATES
+            | methods::UPDATE_TEMPLATE
+            | methods::DESCRIBE_APP
+            | methods::DESCRIBE_ELEMENTS
+            | methods::LIST_THEMES
+            | methods::GET_THEME
+            | methods::CREATE_THEME
+            | methods::UPDATE_THEME
+            | methods::DELETE_THEME
+            | methods::USE_THEME
+            | methods::WATCH_THEMES
+            | methods::SET_BUILTIN_PLUGINS
+            | methods::POST_NOTIFICATION
+            | methods::EXPORT_PLUGIN
+            | methods::CLOUD_SET_REACH
+            | methods::CLOUD_SESSION_SET_REACH
+            | methods::UPSERT_MCP_SERVER
+            | methods::SET_MCP_SERVER_ENABLED
+            | methods::DELETE_MCP_SERVER
+            | methods::START_MCP_AUTH
+            | methods::POLL_MCP_AUTH
+            | methods::CANCEL_MCP_AUTH
+            | methods::DISCONNECT_MCP_AUTH
+            | methods::REQUEST_MCP_CHANGE
+            | methods::GET_MCP_REQUEST
+            | methods::RESOLVE_MCP_REQUEST
+    )
+}
+
+pub fn peer_refused(method: &str, params: &serde_json::Value) -> bool {
+    if local_only(method) {
+        return true;
+    }
+    match method {
+        methods::INSTALL_PLUGIN => params.get("path").is_some_and(|path| !path.is_null()),
+        _ => false,
+    }
+}
+
+pub fn app_forward_only(method: &str, params: &serde_json::Value) -> bool {
+    match method {
+        methods::REVIEW_PLUGIN | methods::STAGE_PLUGIN_PACKAGE => true,
+        methods::DECIDE_PLUGIN => params.get("allow").is_none_or(|allow| allow != &serde_json::Value::Bool(false)),
+        methods::INSTALL_PLUGIN => params.get("upload").is_some_and(|upload| !upload.is_null()),
+        _ => false,
+    }
+}
+
+pub fn agent_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        methods::ENGINE_INFO
+            | methods::LOCAL_DEVICE
+            | methods::WATCH_DEVICES
+            | methods::DEVICE_STATS
+            | methods::WATCH_SPACES
+            | methods::WATCH_CHATS
+            | methods::WATCH_SESSIONS
+            | methods::WATCH_DOC_MESSAGES
+            | methods::LIST_HARNESSES
+            | methods::LIST_MODELS
+            | methods::LIST_AGENT_ACCOUNTS
+            | methods::MUTATE
+            | methods::QUEUE_MESSAGE
+            | methods::QUEUE_COMMAND
+            | methods::PUBLISH_VISUAL
+            | methods::PUBLISH_IMAGE
+            | methods::AWAIT_BACKGROUND
+            | methods::REGISTER_DELEGATED_TASK
+            | methods::UPDATE_DELEGATED_TASK
+            | methods::NOTE_HANDED
+            | methods::LIST_DELEGATED_TASKS
+            | methods::RUN_COMMAND
+            | methods::READ_COMMAND_OUTPUT
+            | methods::STOP_COMMAND
+            | methods::LIST_BACKGROUND_COMMANDS
+            | methods::LIST_PLUGINS
+            | methods::PLUGIN_STATUS
+            | methods::NEW_PLUGIN
+            | methods::INSTALL_PLUGIN
+            | methods::CHECK_PLUGIN_UPDATES
+            | methods::EXPORT_PLUGIN
+            | methods::LIST_PLUGIN_TOOLS
+            | methods::WATCH_PLUGIN_TOOLS
+            | methods::CALL_PLUGIN_TOOL
+            | methods::DESCRIBE_ELEMENTS
+            | methods::LIST_TEMPLATES
+            | methods::DESCRIBE_APP
+            | methods::CREATE_TEMPLATE
+            | methods::USE_TEMPLATE
+            | methods::TEMPLATE_STATUS
+            | methods::DELETE_TEMPLATE
+            | methods::EXPORT_TEMPLATE
+            | methods::IMPORT_TEMPLATE
+            | methods::LIST_MCP_SERVERS
+            | methods::REQUEST_MCP_CHANGE
+            | methods::GET_MCP_REQUEST
+            | methods::LIST_THEMES
+            | methods::GET_THEME
+            | methods::CREATE_THEME
+            | methods::UPDATE_THEME
+            | methods::DELETE_THEME
+            | methods::USE_THEME
+    )
+}
+
 pub mod capability_errors {
     pub const PULL_REQUESTS_CLI_UNAVAILABLE: &str = "pull_requests.cli_unavailable";
     pub const PULL_REQUESTS_AUTHENTICATION: &str = "pull_requests.authentication";
@@ -377,6 +454,8 @@ pub mod capability_errors {
     pub const PULL_REQUESTS_TIMEOUT: &str = "pull_requests.timeout";
     pub const PULL_REQUESTS_DECODE: &str = "pull_requests.decode";
     pub const PULL_REQUESTS_COMMAND_FAILED: &str = "pull_requests.command_failed";
+    pub const TOOL_OUTPUT_UNAVAILABLE: &str = "tool_output.unavailable";
+    pub const TOOL_OUTPUT_NOT_FINISHED: &str = "tool_output.not_finished";
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -385,7 +464,6 @@ pub enum RpcError {
     UnknownMethod(String),
     #[error("bad params: {0}")]
     BadParams(String),
-    /// Stable machine-readable capability failure preserved across transports.
     #[error("capability error: {0}")]
     Capability(String),
     #[error("{0}")]
@@ -396,7 +474,6 @@ pub enum RpcError {
     Closed,
 }
 
-/// A client-originated frame.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientFrame {
     pub id: u64,
@@ -408,12 +485,9 @@ pub struct ClientFrame {
     pub cancel: bool,
 }
 
-/// A server-originated frame. Exactly one of `ok` / `err` / `item` / `done` is meaningful.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerFrame {
     pub id: u64,
-    /// `"ok": null` is a reply whose value is `null` (for example an absent
-    /// `Option`), distinct from a frame without `ok`.
     #[serde(
         default,
         deserialize_with = "present_value",
@@ -435,16 +509,12 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
-/// What a service returns for one invocation.
 pub enum RpcReply {
-    /// Unary response — sent as `{id, ok}`.
     Value(serde_json::Value),
-    /// Stream — each item sent as `{id, item}`, then `{id, done: true}` when it ends.
     Stream(BoxStream<'static, serde_json::Value>),
 }
 
 impl RpcReply {
-    /// Serialize a value into a unary reply.
     pub fn value<T: Serialize>(value: &T) -> Result<Self, RpcError> {
         serde_json::to_value(value)
             .map(RpcReply::Value)
@@ -452,22 +522,17 @@ impl RpcReply {
     }
 }
 
-/// Server-side dispatch: one implementation serves every transport.
 #[async_trait]
 pub trait RpcService: Send + Sync + 'static {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError>;
 }
 
-/// Deserialize typed params out of the envelope's `params` value.
 pub fn parse_params<T: serde::de::DeserializeOwned>(
     params: serde_json::Value,
 ) -> Result<T, RpcError> {
     serde_json::from_value(params).map_err(|e| RpcError::BadParams(e.to_string()))
 }
 
-/// Spawn an in-memory server for `service` and return a connected client.
-/// Same envelopes, same dispatch loop as the WebSocket path — the in-process UI
-/// transport (ARCHITECTURE §1 "zero serialization shortcuts").
 pub fn memory_client(service: Arc<dyn RpcService>) -> RpcClient {
     let (client_out, server_in) = tokio::sync::mpsc::channel::<String>(256);
     let (server_out, client_in) = tokio::sync::mpsc::channel::<String>(256);
@@ -517,8 +582,6 @@ mod tests {
                 item
             });
             if method == methods::WATCH_HARNESS_UPDATES {
-                // Update watches send an initial status snapshot, then may stay
-                // quiet indefinitely. Legacy peers do not send a readiness frame.
                 return Ok(RpcReply::Stream(
                     futures::stream::once(async { serde_json::json!([]) })
                         .chain(stream)
@@ -538,6 +601,13 @@ mod tests {
         ) -> Result<RpcReply, RpcError> {
             match method {
                 "Echo" => Ok(RpcReply::Value(params)),
+                methods::LIST_WORKSPACE_DIRECTORY => {
+                    // Fixture stand-in for the engine's workspace dispatch: a
+                    // granted call reaches here and echoes its target.
+                    RpcReply::value(&serde_json::json!({
+                        "space": params.get("spaceId"),
+                    }))
+                }
                 "Count" => {
                     let n = params.get("n").and_then(|v| v.as_u64()).unwrap_or(0);
                     Ok(RpcReply::Stream(
@@ -551,6 +621,103 @@ mod tests {
                 )),
                 other => Err(RpcError::UnknownMethod(other.into())),
             }
+        }
+    }
+
+    #[test]
+    fn what_a_cloud_chat_reaches_is_set_by_this_devices_app_alone() {
+        for method in [methods::CLOUD_SET_REACH, methods::CLOUD_SESSION_SET_REACH] {
+            assert!(local_only(method), "{method}");
+            assert!(peer_refused(method, &serde_json::Value::Null), "{method}");
+            assert!(!agent_allowed(method), "{method}");
+        }
+    }
+
+    #[test]
+    fn managed_mcp_server_mutations_and_auth_are_local_only_and_never_agent_allowed() {
+        for method in [
+            methods::UPSERT_MCP_SERVER,
+            methods::SET_MCP_SERVER_ENABLED,
+            methods::DELETE_MCP_SERVER,
+            methods::START_MCP_AUTH,
+            methods::POLL_MCP_AUTH,
+            methods::CANCEL_MCP_AUTH,
+            methods::DISCONNECT_MCP_AUTH,
+        ] {
+            assert!(local_only(method), "{method}");
+            assert!(peer_refused(method, &serde_json::Value::Null), "{method}");
+            assert!(!agent_allowed(method), "{method}");
+        }
+        for method in [methods::WATCH_MCP_SERVERS, methods::REFRESH_MCP_SERVERS] {
+            assert!(!local_only(method), "{method}");
+            assert!(!agent_allowed(method), "{method}");
+        }
+        assert!(!local_only(methods::LIST_MCP_SERVERS));
+        assert!(agent_allowed(methods::LIST_MCP_SERVERS));
+        for method in [methods::REQUEST_MCP_CHANGE, methods::GET_MCP_REQUEST] {
+            assert!(local_only(method), "{method}");
+            assert!(agent_allowed(method), "{method}");
+        }
+        assert!(local_only(methods::RESOLVE_MCP_REQUEST));
+        assert!(peer_refused(methods::RESOLVE_MCP_REQUEST, &serde_json::Value::Null));
+        assert!(!agent_allowed(methods::RESOLVE_MCP_REQUEST));
+    }
+
+    #[test]
+    fn plugin_methods_are_local_only_but_managing_delivering_and_serving() {
+        for method in [
+            methods::NEW_PLUGIN,
+            methods::SIGN_PLUGIN,
+            methods::VERIFY_PLUGIN,
+            methods::LIST_PLUGIN_TOOLS,
+            methods::WATCH_PLUGIN_TOOLS,
+            methods::CALL_PLUGIN_TOOL,
+            methods::SERVE_PLUGIN_TOOLS,
+            methods::PLUGIN_TOOL_RESULT,
+            methods::PLUGIN_SEND,
+            methods::CALL_PLUGIN_SERVICE,
+            methods::WATCH_PLUGIN_CHANNEL,
+            methods::PLUGIN_SIGNING_KEY,
+            methods::LIST_TEMPLATES,
+            methods::CREATE_TEMPLATE,
+            methods::USE_TEMPLATE,
+            methods::TEMPLATE_STATUS,
+            methods::DELETE_TEMPLATE,
+            methods::EXPORT_TEMPLATE,
+            methods::IMPORT_TEMPLATE,
+            methods::DECIDE_TEMPLATE,
+            methods::CHECK_TEMPLATE_UPDATES,
+            methods::UPDATE_TEMPLATE,
+            methods::DESCRIBE_APP,
+            methods::LIST_THEMES,
+            methods::GET_THEME,
+            methods::CREATE_THEME,
+            methods::UPDATE_THEME,
+            methods::DELETE_THEME,
+            methods::USE_THEME,
+            methods::WATCH_THEMES,
+        ] {
+            assert!(local_only(method), "{method}");
+        }
+        assert!(!local_only(methods::PLUGIN_DELIVER));
+        assert!(!local_only(methods::SERVE_PLUGIN_CALL));
+        assert!(local_only(methods::PLUGIN_AGENTS));
+        assert!(!local_only(methods::SERVE_PLUGIN_AGENTS));
+        assert!(!agent_allowed(methods::PLUGIN_AGENTS) && !agent_allowed(methods::SERVE_PLUGIN_AGENTS));
+        for method in [
+            methods::LIST_PLUGINS,
+            methods::WATCH_PLUGINS,
+            methods::DECIDE_PLUGIN,
+            methods::SET_PLUGIN_OFF,
+            methods::REMOVE_PLUGIN,
+            methods::INSTALL_PLUGIN,
+            methods::STAGE_PLUGIN_PACKAGE,
+            methods::REVIEW_PLUGIN,
+            methods::CHECK_PLUGIN_UPDATES,
+            methods::UPDATE_PLUGIN,
+            methods::PLUGIN_STATUS,
+        ] {
+            assert!(!local_only(method), "{method}");
         }
     }
 
@@ -718,14 +885,17 @@ mod tests {
         assert_eq!(frame.ok, None);
     }
 
-    /// Serve `TestService` on an ephemeral port behind `token`.
     async fn serve_test(token: &str) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve_ws_listener(
+        tokio::spawn(serve_ws_listener_scoped(
             listener,
             Arc::new(TestService),
-            token.to_string(),
+            crate::ipc_auth::IpcTokens {
+                full: token.to_string(),
+                agent: crate::ipc_auth::generate_token().unwrap(),
+            },
+            None,
         ));
         port
     }
@@ -753,13 +923,10 @@ mod tests {
         assert_eq!(items.recv().await, None);
     }
 
-    /// A reply past tungstenite's default 16 MiB frame cap (a long chat's
-    /// transcript watch) must arrive, not drop the connection.
     #[tokio::test]
     async fn websocket_carries_messages_past_the_default_frame_cap() {
         let token = ipc_auth::generate_token().unwrap();
         let port = serve_test(&token).await;
-        // Multi-byte chars so fragment boundaries land mid-codepoint.
         let big = "é".repeat(9_500_000);
 
         let client = connect_ws(&format!("ws://127.0.0.1:{port}"), Some(&token))
@@ -769,8 +936,6 @@ mod tests {
         assert_eq!(echoed.as_str().map(str::len), Some(big.len()));
         assert_eq!(client.close_reason(), None);
 
-        // A peer still on tungstenite's default limits (an older app build)
-        // reassembles the fragmented reply too.
         use futures::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
         let mut req = format!("ws://127.0.0.1:{port}")
@@ -786,7 +951,6 @@ mod tests {
             cancel: false,
         })
         .unwrap();
-        // It sends one unfragmented frame past 16 MiB: the raised cap takes it.
         assert!(request.len() > 16 << 20);
         legacy.send(Message::Text(request)).await.unwrap();
         let reply = loop {
@@ -802,7 +966,6 @@ mod tests {
         );
     }
 
-    /// Raw handshake status for a dial with the given headers (`None` = served).
     async fn handshake_status(port: u16, headers: &[(&str, &str)]) -> Option<u16> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut req = format!("ws://127.0.0.1:{port}")
@@ -830,9 +993,6 @@ mod tests {
         let port = serve_test(&token).await;
         let bearer = format!("Bearer {token}");
 
-        // A browser page opening ws://127.0.0.1:{port} always sends Origin;
-        // the server must refuse the handshake before serving any RPC — even
-        // when the bearer is right.
         assert_eq!(
             handshake_status(
                 port,
@@ -846,8 +1006,6 @@ mod tests {
             "handshake carrying an Origin header must be rejected"
         );
 
-        // A native viewport (no Origin) still connects and can call RPC — the
-        // reject must not be a blanket denial.
         let client = connect_ws(&format!("ws://127.0.0.1:{port}"), Some(&token))
             .await
             .unwrap();
@@ -855,12 +1013,114 @@ mod tests {
         assert_eq!(echoed, serde_json::json!("ok"));
     }
 
+    struct WhoAsked;
+    #[async_trait]
+    impl RpcService for WhoAsked {
+        async fn handle(&self, _method: &str, _params: serde_json::Value) -> Result<RpcReply, RpcError> {
+            Ok(RpcReply::Value(serde_json::json!(format!("{:?}", crate::caller()))))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_token_refuses_everything_that_grants_power() {
+        let tokens = ipc_auth::IpcTokens::generate().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_ws_listener_scoped(listener, Arc::new(WhoAsked), tokens.clone(), None));
+        let url = format!("ws://127.0.0.1:{port}");
+
+        let agent = connect_ws(&url, Some(&tokens.agent)).await.unwrap();
+        for method in [
+            methods::DECIDE_PLUGIN,
+            methods::REVIEW_PLUGIN,
+            methods::STAGE_PLUGIN_PACKAGE,
+            methods::SIGN_PLUGIN,
+            methods::PLUGIN_SIGNING_KEY,
+            methods::DECIDE_TEMPLATE,
+            methods::REVIEW_TEMPLATE,
+            methods::UPDATE_PLUGIN,
+            methods::UPDATE_TEMPLATE,
+            methods::APPLY_UPDATE,
+            methods::ACCESS_TOKEN,
+            methods::STEP_UP,
+            methods::DELETE_ACCOUNT,
+            methods::SIGN_IN,
+            methods::COMPLETE_SIGN_IN,
+            methods::SIGN_OUT,
+            methods::SET_PLUGIN_OFF,
+            methods::REMOVE_PLUGIN,
+            methods::SET_BUILTIN_PLUGINS,
+            methods::OPEN_TERMINAL,
+            methods::WRITE_TERMINAL,
+            methods::WRITE_WORKSPACE_FILE,
+            methods::WATCH_THEMES,
+            methods::READ_TOOL_OUTPUT,
+        ] {
+            assert!(!agent_allowed(method), "{method}");
+            match agent.call(method, serde_json::json!({})).await {
+                Err(RpcError::Failed(message)) => assert!(message.contains("isn't open to agents"), "{method}: {message}"),
+                other => panic!("an agent reached {method}: {other:?}"),
+            }
+        }
+        let asked = agent.call(methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+        assert!(asked.as_str().unwrap().starts_with("Agent"), "{asked}");
+        let asked = agent.call(methods::EXPORT_PLUGIN, serde_json::json!({})).await.unwrap();
+        assert!(asked.as_str().unwrap().starts_with("Agent"), "{asked}");
+        let asked = agent
+            .call(methods::RUN_COMMAND, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(asked.as_str().unwrap().starts_with("Agent"), "{asked}");
+        for method in [methods::LIST_THEMES, methods::GET_THEME, methods::CREATE_THEME, methods::UPDATE_THEME, methods::DELETE_THEME, methods::USE_THEME] {
+            assert!(agent_allowed(method), "{method}");
+            let asked = agent.call(method, serde_json::json!({})).await.unwrap();
+            assert!(asked.as_str().unwrap().starts_with("Agent"), "{method}: {asked}");
+        }
+
+        let app = connect_ws(&url, Some(&tokens.full)).await.unwrap();
+        for method in [methods::DECIDE_PLUGIN, methods::ACCESS_TOKEN] {
+            let asked = app.call(method, serde_json::json!({})).await.unwrap();
+            assert_eq!(asked, serde_json::json!("Local"), "{method}");
+        }
+    }
+
+    #[test]
+    fn peers_may_review_allow_and_install_but_not_sign_or_name_a_path() {
+        let hash = "ab".repeat(32);
+        assert!(!peer_refused(methods::DECIDE_PLUGIN, &serde_json::json!({"id": "x", "allow": true, "hash": hash, "review": "r"})));
+        assert!(!peer_refused(methods::DECIDE_PLUGIN, &serde_json::json!({"id": "x", "allow": false})));
+        assert!(!peer_refused(methods::REVIEW_PLUGIN, &serde_json::json!({"id": "x", "hash": hash})));
+        assert!(!peer_refused(methods::STAGE_PLUGIN_PACKAGE, &serde_json::json!({"data": ""})));
+        assert!(!peer_refused(methods::INSTALL_PLUGIN, &serde_json::json!({"upload": "u"})));
+        assert!(peer_refused(methods::INSTALL_PLUGIN, &serde_json::json!({"path": "/x"})));
+        assert!(!peer_refused(methods::INSTALL_PLUGIN, &serde_json::json!({"url": "https://x", "path": null})));
+        assert!(peer_refused(methods::REVIEW_TEMPLATE, &serde_json::json!({})));
+        assert!(peer_refused(methods::SIGN_PLUGIN, &serde_json::json!({})));
+        assert!(peer_refused(methods::DELETE_ACCOUNT, &serde_json::json!({})));
+    }
+
+    #[test]
+    fn approvals_and_files_go_to_another_device_only_from_the_app() {
+        for (method, params) in [
+            (methods::REVIEW_PLUGIN, serde_json::json!({})),
+            (methods::STAGE_PLUGIN_PACKAGE, serde_json::json!({})),
+            (methods::DECIDE_PLUGIN, serde_json::json!({"allow": true})),
+            (methods::DECIDE_PLUGIN, serde_json::json!({"allow": "yes"})),
+            (methods::INSTALL_PLUGIN, serde_json::json!({"upload": "u"})),
+        ] {
+            assert!(app_forward_only(method, &params), "{method} {params}");
+            assert!(!agent_allowed(method) || method == methods::INSTALL_PLUGIN, "{method}");
+        }
+        assert!(!app_forward_only(methods::DECIDE_PLUGIN, &serde_json::json!({"allow": false})));
+        assert!(!app_forward_only(methods::INSTALL_PLUGIN, &serde_json::json!({"url": "https://x"})));
+        assert!(!app_forward_only(methods::LIST_PLUGINS, &serde_json::json!({})));
+    }
+
     #[tokio::test]
     async fn handshake_requires_the_engine_bearer() {
         let token = ipc_auth::generate_token().unwrap();
         let port = serve_test(&token).await;
 
-        // Any local process can reach the port; without the token it gets 401.
         assert_eq!(handshake_status(port, &[]).await, Some(401));
         let wrong = format!("Bearer {}", ipc_auth::generate_token().unwrap());
         assert_eq!(
@@ -880,7 +1140,6 @@ mod tests {
         };
         assert!(error.contains("401"), "{error}");
 
-        // The right token is served.
         let right = format!("Bearer {token}");
         assert_eq!(
             handshake_status(port, &[("authorization", &right)]).await,
@@ -893,10 +1152,244 @@ mod tests {
         );
     }
 
+    /// Serve `TestService` behind `token` with a grants file at `grants`.
+    async fn serve_test_with_grants(token: &str, grants: &std::path::Path) -> u16 {
+        serve_test_with_tokens(
+            crate::ipc_auth::IpcTokens {
+                full: token.to_string(),
+                agent: crate::ipc_auth::generate_token().unwrap(),
+            },
+            grants,
+        )
+        .await
+    }
+
+    /// Serve `TestService` behind both IPC tokens with a grants file at `grants`.
+    async fn serve_test_with_tokens(
+        tokens: crate::ipc_auth::IpcTokens,
+        grants: &std::path::Path,
+    ) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_ws_listener_scoped(
+            listener,
+            Arc::new(TestService),
+            tokens,
+            Some(grants.to_path_buf()),
+        ));
+        port
+    }
+
+    #[tokio::test]
+    async fn grant_bearers_are_served_scoped_over_the_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let grants = grants::grants_path(dir.path());
+        let main = ipc_auth::generate_token().unwrap();
+        let grant_token = ipc_auth::generate_token().unwrap();
+        grants::write_grants(
+            &grants,
+            &grants::GrantsFile {
+                format_version: grants::GRANTS_FORMAT_VERSION,
+                grants: vec![grants::GrantRecord {
+                    name: "desk.work".into(),
+                    token: grant_token.clone(),
+                    space_ids: vec!["space-1".into()],
+                }],
+            },
+        )
+        .unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}",
+            serve_test_with_grants(&main, &grants).await
+        );
+
+        // The grant bearer is a real session…
+        let scoped = connect_ws(&url, Some(&grant_token)).await.unwrap();
+        let ok = scoped
+            .call(
+                methods::LIST_WORKSPACE_DIRECTORY,
+                serde_json::json!({"spaceId": "space-1"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok, serde_json::json!({"space": "space-1"}));
+
+        // …but a workspace outside its allow-set is refused server-side, and
+        // the refusal reaches the client as a capability error.
+        let error = match scoped
+            .call(
+                methods::LIST_WORKSPACE_DIRECTORY,
+                serde_json::json!({"spaceId": "space-other"}),
+            )
+            .await
+        {
+            Ok(reply) => panic!("a non-granted workspace must not be served: {reply:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("not authorized"), "{error}");
+
+        // Default-deny (finding F-B1): a grant bearer is refused everything
+        // outside the allow-list, proven over the real wire — executing
+        // methods, chat sends, and a method the fixture has never heard of.
+        for method in [
+            "Echo",
+            methods::OPEN_TERMINAL,
+            methods::RUN_PROJECT_ACTION,
+            methods::QUEUE_MESSAGE,
+            "SomeMethodAddedLater",
+        ] {
+            match scoped
+                .call(method, serde_json::json!({"chatId": "c"}))
+                .await
+            {
+                Ok(reply) => panic!("default-deny leaked {method} over the wire: {reply:?}"),
+                Err(error) => assert!(
+                    error.to_string().contains("does not authorize"),
+                    "{method}: {error}"
+                ),
+            }
+        }
+
+        // The main ipc-token still reaches everything, byte-compatible with
+        // pre-grant behavior even while a grants file is present.
+        let full = connect_ws(&url, Some(&main)).await.unwrap();
+        assert_eq!(
+            full.call("Echo", serde_json::json!("x")).await.unwrap(),
+            serde_json::json!("x")
+        );
+        assert_eq!(
+            full.call(
+                methods::LIST_WORKSPACE_DIRECTORY,
+                serde_json::json!({"spaceId": "space-other"}),
+            )
+            .await
+            .unwrap(),
+            serde_json::json!({"space": "space-other"})
+        );
+        assert_eq!(
+            handshake_status(
+                listener_port(&url),
+                &[("authorization", &format!("Bearer {main}"))]
+            )
+            .await,
+            None
+        );
+    }
+
+    fn listener_port(url: &str) -> u16 {
+        url.rsplit(':').next().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn grant_and_agent_bearers_share_one_listener_without_crossing() {
+        let dir = tempfile::tempdir().unwrap();
+        let grants = grants::grants_path(dir.path());
+        let grant_token = ipc_auth::generate_token().unwrap();
+        grants::write_grants(
+            &grants,
+            &grants::GrantsFile {
+                format_version: grants::GRANTS_FORMAT_VERSION,
+                grants: vec![grants::GrantRecord {
+                    name: "desk.work".into(),
+                    token: grant_token.clone(),
+                    space_ids: vec!["space-1".into()],
+                }],
+            },
+        )
+        .unwrap();
+        let tokens = ipc_auth::IpcTokens::generate().unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}",
+            serve_test_with_tokens(tokens.clone(), &grants).await
+        );
+
+        // The agent bearer is an agent session while a grants file is present:
+        // the refusal comes from the agent guard, not from a grant scope.
+        let agent = connect_ws(&url, Some(&tokens.agent)).await.unwrap();
+        match agent.call(methods::OPEN_TERMINAL, serde_json::json!({})).await {
+            Err(RpcError::Failed(message)) => {
+                assert!(message.contains("isn't open to agents"), "{message}")
+            }
+            other => panic!("the agent bearer reached OpenTerminal: {other:?}"),
+        }
+
+        // The grant bearer stays scoped: never widened to an agent session.
+        let scoped = connect_ws(&url, Some(&grant_token)).await.unwrap();
+        assert_eq!(
+            scoped
+                .call(
+                    methods::LIST_WORKSPACE_DIRECTORY,
+                    serde_json::json!({"spaceId": "space-1"}),
+                )
+                .await
+                .unwrap(),
+            serde_json::json!({"space": "space-1"})
+        );
+        match scoped.call(methods::OPEN_TERMINAL, serde_json::json!({"chatId": "c"})).await {
+            Err(error) => assert!(error.to_string().contains("does not authorize"), "{error}"),
+            Ok(reply) => panic!("a grant bearer reached OpenTerminal: {reply:?}"),
+        }
+
+        // The main bearer is still full.
+        let full = connect_ws(&url, Some(&tokens.full)).await.unwrap();
+        assert_eq!(
+            full.call("Echo", serde_json::json!("full")).await.unwrap(),
+            serde_json::json!("full")
+        );
+
+        // A grants file that exists but cannot be understood refuses the
+        // agent bearer too: no session falls back to wider access.
+        std::fs::write(&grants, "{\"formatVersion\":99,\"grants\":[]}").unwrap();
+        let port = serve_test_with_tokens(tokens.clone(), &grants).await;
+        assert_eq!(
+            handshake_status(port, &[("authorization", &format!("Bearer {}", tokens.agent))])
+                .await,
+            Some(503)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_grants_file_refuses_every_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let grants = grants::grants_path(dir.path());
+        std::fs::write(&grants, "{\"formatVersion\":99,\"grants\":[]}").unwrap();
+        let main = ipc_auth::generate_token().unwrap();
+        let port = serve_test_with_grants(&main, &grants).await;
+
+        // Fail closed: even the main bearer is not served while the grants
+        // file exists but cannot be understood.
+        assert_eq!(
+            handshake_status(port, &[("authorization", &format!("Bearer {main}"))]).await,
+            Some(503),
+            "a corrupt grants file must not serve any session"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_absent_grants_file_is_the_valid_pre_grant_state() {
+        let dir = tempfile::tempdir().unwrap();
+        // The grants path is wired on every engine start, but no `grant-add`
+        // has ever run: the file simply does not exist. This is NOT a failure
+        // (finding F-A17-1: conflating it with a corrupt file made a default
+        // install refuse its own IPC sessions).
+        let grants = grants::grants_path(dir.path());
+        let main = ipc_auth::generate_token().unwrap();
+        let port = serve_test_with_grants(&main, &grants).await;
+
+        let url = format!("ws://127.0.0.1:{port}/rpc");
+        let client = connect_ws(&url, Some(&main)).await.unwrap();
+        assert_eq!(
+            client
+                .call("Echo", serde_json::json!("pre-grant"))
+                .await
+                .unwrap(),
+            serde_json::json!("pre-grant")
+        );
+    }
+
     #[tokio::test]
     async fn connect_ipc_reads_the_published_token_at_dial_time() {
         let dir = tempfile::tempdir().unwrap();
-        // Engine start #1.
         let first = ipc_auth::issue_token(dir.path()).unwrap();
         let first_port = serve_test(&first).await;
         let client = connect_ipc(first_port, Some(dir.path())).await.unwrap();
@@ -905,8 +1398,6 @@ mod tests {
             serde_json::json!(1)
         );
 
-        // Engine restart: a new token replaces the file. The next dial picks
-        // it up without any client-side configuration.
         let second = ipc_auth::issue_token(dir.path()).unwrap();
         let second_port = serve_test(&second).await;
         let client = connect_ipc(second_port, Some(dir.path())).await.unwrap();
@@ -915,7 +1406,6 @@ mod tests {
             serde_json::json!(2)
         );
 
-        // A client holding only the stale file is refused with a clear reason.
         let stale = tempfile::tempdir().unwrap();
         ipc_auth::write_token(&ipc_auth::token_path(stale.path()), &first).unwrap();
         let error = match connect_ipc(second_port, Some(stale.path())).await {
@@ -933,7 +1423,6 @@ mod tests {
             .await
             .unwrap();
         drop(items);
-        // The next unary call still works — the dead stream didn't wedge the connection.
         let echoed = client.call("Echo", serde_json::json!(2)).await.unwrap();
         assert_eq!(echoed, serde_json::json!(2));
     }

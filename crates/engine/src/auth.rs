@@ -1,27 +1,3 @@
-//! Auth — the engine owns the WorkOS session for its device (feature-inventory §3.7,
-//! ARCHITECTURE §5). Port of zeron's `apps/backend/src/auth.ts`.
-//!
-//! The engine is a public client: it builds the AuthKit authorize URL itself but
-//! delegates the secret-bearing **code exchange** and **refresh** to the edge Worker
-//! (`/auth/exchange`, `/auth/refresh` — the WorkOS API key lives only there).
-//!
-//! Three modes:
-//! - **Runner** (a Cloud device — `{data_dir}/runner.json`, see [`crate::runner`]): always
-//!   signed in as the enrolled `{userId}` in `{orgId}`; bearers are runner JWTs minted by a
-//!   signed `POST /runner/token`, cached + refreshed with the same single-flight, cooldown
-//!   and background loop as WorkOS. Never touches `session.json` or WorkOS.
-//! - **Dev** (no WorkOS client id configured, or the edge reports `auth: "dev"`): always
-//!   signed in; the bearer IS the configured user id (current M2/M3 behavior).
-//! - **WorkOS**: authorization-code flow. Headed devices use a loopback callback server
-//!   on an ephemeral port; headless devices use the paste-code flow (the redirect is the
-//!   edge's hosted `/auth/cli/callback` page, which shows `state.code` to paste back via
-//!   stdin or the `CompleteSignIn` RPC). The refresh token is persisted 0600 in the data
-//!   dir; access tokens are cached with dual-clock expiry (monotonic AND wall, whichever
-//!   aged more — see [`AccessEntry`]) and refreshed on demand plus by a background loop,
-//!   so the device-room relay and room clients always dial with a live `?token=`, even
-//!   on the first redial after a laptop wakes from sleep. Org onboarding: an org-less session is `NeedsOrganization`; `SelectOrg`
-//!   runs an org-scoped refresh and the state follows the returned token's `org_id`.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -37,14 +13,12 @@ use crate::http_error::describe_http_error;
 use zeron_rpc::TokenError;
 
 const SIGN_IN_TTL: Duration = Duration::from_secs(15 * 60);
-/// Refresh when the cached token has less than this much life left.
 const TOKEN_SLACK: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH_RETRY_BASE: Duration = Duration::from_secs(1);
-/// DNS can recover without an OS path event. Keep polling even at the cap.
+const RUNNER_RETRY_BASE: Duration = Duration::from_millis(250);
+const RUNNER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REFRESH_RETRY_CAP: Duration = Duration::from_secs(5);
-/// A runner whose key the edge rejected (device deleted/revoked) retries
-/// this slowly: it stays dark, but recovers if the rejection was transient.
 const RUNNER_REJECTED_RETRY: Duration = Duration::from_secs(60);
 
 type RefreshFlight =
@@ -75,10 +49,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-// ---------------------------------------------------------------------------
-// Wire types (feature-inventory §2 AuthRpc)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthUser {
     pub id: String,
@@ -95,9 +65,6 @@ pub struct OrgMembership {
     pub name: String,
 }
 
-/// AuthStatus stream payload (`SignedOut | NeedsOrganization{user} |
-/// SignedIn{user, orgId?}`). Serializes as the canonical [`zeron_proto::AuthState`]
-/// wire shape (`{"state": "signedIn", …}`) so every client parses one form.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuthState {
     SignedOut,
@@ -129,7 +96,6 @@ impl AuthState {
         }
     }
 
-    /// The proto wire twin — the one shape the engine emits over AuthStatus.
     pub fn to_proto(&self) -> zeron_proto::AuthState {
         let profile = |user: &AuthUser| zeron_proto::UserProfile {
             id: user.id.clone(),
@@ -155,23 +121,45 @@ impl Serialize for AuthState {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Config + construction
-// ---------------------------------------------------------------------------
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScreenHint {
+    #[serde(rename = "sign-in")]
+    SignIn,
+    #[serde(rename = "sign-up")]
+    SignUp,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInOptions {
+    #[serde(default)]
+    pub screen_hint: Option<ScreenHint>,
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+impl SignInOptions {
+    fn query(&self) -> String {
+        let mut query = String::new();
+        match self.screen_hint {
+            Some(ScreenHint::SignIn) => query.push_str("&screen_hint=sign-in"),
+            Some(ScreenHint::SignUp) => query.push_str("&screen_hint=sign-up"),
+            None => {}
+        }
+        if self.fresh {
+            query.push_str("&max_age=0");
+        }
+        query
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
-    /// Edge base URL (`/auth/*` routes).
     pub edge_url: String,
-    /// Data dir for the persisted session (`session.json`, 0600).
     pub data_dir: PathBuf,
-    /// WorkOS client id; `None` = dev mode.
     pub workos_client_id: Option<String>,
-    /// WorkOS API base (authorize URL host).
     pub workos_api_base: String,
-    /// Dev-mode bearer/user id (mirrors the old `ZERON_EDGE_TOKEN` behavior).
     pub dev_user_id: String,
-    /// Loopback callback port; `None` = ephemeral.
     pub callback_port: Option<u16>,
 }
 
@@ -188,7 +176,6 @@ impl AuthConfig {
     }
 }
 
-/// The persisted session (refresh token + user + last org scope).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredSession {
@@ -198,15 +185,6 @@ struct StoredSession {
     org_id: Option<String>,
 }
 
-/// Access-token cache. Expiry ages the token's own lifetime (`exp - iat`) by
-/// BOTH clocks, pessimistically. Monotonic alone (`Instant`) freezes across
-/// system sleep (macOS `mach_absolute_time` and Linux `CLOCK_MONOTONIC` both
-/// exclude suspend), so a laptop waking from hours of sleep presented a
-/// wall-expired token that still read "fresh" — every room/relay redial got a
-/// 401 with the same stale bearer and sync never recovered (user report).
-/// Wall clock alone breaks under skewed device clocks (`exp` vs local time);
-/// the elapsed-since-issue reading is skew-immune, and a BACKWARD wall step
-/// (NTP correction) degrades harmlessly to the monotonic reading.
 struct AccessEntry {
     token: String,
     ttl: Duration,
@@ -252,36 +230,67 @@ impl AccessEntry {
 
 struct AuthInner {
     config: AuthConfig,
-    /// `Some(client_id)` = WorkOS mode; `None` = dev mode.
     workos: Option<String>,
-    /// Whether construction loaded a parseable WorkOS session. This is an
-    /// immutable startup fact: refresh or sign-out must not rewrite it.
     loaded_workos_session: bool,
     http: reqwest::Client,
     state_tx: watch::Sender<AuthState>,
     token_tx: watch::Sender<u64>,
     stored: Mutex<Option<StoredSession>>,
     access: Mutex<Option<AccessEntry>>,
-    /// Pending OAuth states plus the cancellation generation that fences code
-    /// exchanges already in flight when sign-out occurs.
     sign_in: Mutex<SignInLifecycle>,
-    /// Single-flight refresh: WorkOS refresh tokens are single-use (rotated per
-    /// exchange); two concurrent refreshes would race and could revoke the session.
     refresh_gate: tokio::sync::Mutex<()>,
     refresh_flight: Mutex<Option<RefreshFlight>>,
-    /// Set at shutdown ([`Auth::quiesce_refresh`]): no refresh after.
     refresh_quiesced: std::sync::atomic::AtomicBool,
-    /// Failed refreshes are shared across every HTTP/WS token consumer, not
-    /// just delayed by the background loop. Resettable without waiting on HTTP.
     refresh_retry: Mutex<RefreshRetry>,
     retry_tx: watch::Sender<u64>,
-    /// Loopback callback listener port, bound lazily on the first headed sign-in.
     loopback: tokio::sync::Mutex<Option<u16>>,
-    /// `Some` = runner mode (a Cloud device's enrolled identity).
     runner: Option<Arc<crate::runner::RunnerIdentity>>,
-    /// The edge definitively rejected the runner's signed token request
-    /// (deleted/revoked device): bearer consumers see `SignedOut`.
     runner_rejected: std::sync::atomic::AtomicBool,
+    step_up: Mutex<Option<(String, Instant)>>,
+    step_up_states: Mutex<std::collections::HashSet<String>>,
+    fresh_ticket: Mutex<Option<FreshTicketHook>>,
+}
+
+const STEP_UP_TTL: Duration = Duration::from_secs(10 * 60);
+const FRESH_TICKET_WAIT: Duration = Duration::from_secs(8);
+
+pub type FreshTicketHook =
+    Arc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+#[derive(Debug)]
+pub enum DeleteAccountError {
+    StepUpRequired,
+    SignedOut,
+    Offline(String),
+    Refused { code: String, organization: Option<String> },
+}
+
+impl DeleteAccountError {
+    pub fn code(&self) -> &str {
+        match self {
+            DeleteAccountError::StepUpRequired => "step_up_required",
+            DeleteAccountError::SignedOut => "signed_out",
+            DeleteAccountError::Offline(_) => "offline",
+            DeleteAccountError::Refused { code, .. } => code,
+        }
+    }
+}
+
+impl std::fmt::Display for DeleteAccountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeleteAccountError::StepUpRequired => write!(f, "Sign in again to confirm it's you, then delete the account"),
+            DeleteAccountError::SignedOut => write!(f, "Sign in first"),
+            DeleteAccountError::Offline(why) => write!(f, "Zeron couldn't reach its server: {why}"),
+            DeleteAccountError::Refused { code, organization } => match (code.as_str(), organization) {
+                ("invalid", _) => write!(f, "That isn't this account's email address"),
+                ("last_admin", Some(org)) => write!(f, "You're the only admin of {org}: make someone else an admin first"),
+                ("last_admin", None) => write!(f, "You're the only admin of an organization others are in: make someone else an admin first"),
+                ("busy", _) => write!(f, "Another change to your organizations is under way; try again in a moment"),
+                _ => write!(f, "The account couldn't be deleted right now; try again later"),
+            },
+        }
+    }
 }
 
 #[derive(Default)]
@@ -290,14 +299,12 @@ struct SignInLifecycle {
     pending: HashMap<String, Instant>,
 }
 
-/// The auth service — cheap to clone by `Arc`.
 #[derive(Clone)]
 pub struct Auth {
     inner: Arc<AuthInner>,
 }
 
 impl Auth {
-    /// Build from config: dev mode unless a WorkOS client id is configured.
     pub fn new(config: AuthConfig) -> Self {
         let workos = config
             .workos_client_id
@@ -327,9 +334,6 @@ impl Auth {
         Self::assemble(config, workos, loaded_workos_session, stored, initial, None)
     }
 
-    /// Runner mode: a Cloud device authenticating with its enrolled key. The
-    /// identity is fixed (`SignedIn{user: userId, org: orgId}`); WorkOS and
-    /// `session.json` are never consulted.
     pub fn new_runner(config: AuthConfig, identity: Arc<crate::runner::RunnerIdentity>) -> Self {
         let initial = AuthState::SignedIn {
             user: AuthUser {
@@ -353,10 +357,11 @@ impl Auth {
         let (state_tx, _) = watch::channel(initial);
         let (token_tx, _) = watch::channel(0);
         let (retry_tx, _) = watch::channel(0);
-        let http = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut http = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
+        if runner.is_some() {
+            http = http.connect_timeout(RUNNER_CONNECT_TIMEOUT);
+        }
+        let http = http.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             inner: Arc::new(AuthInner {
                 config,
@@ -376,16 +381,17 @@ impl Auth {
                 loopback: tokio::sync::Mutex::new(None),
                 runner,
                 runner_rejected: std::sync::atomic::AtomicBool::new(false),
+                step_up: Mutex::new(None),
+                step_up_states: Mutex::new(std::collections::HashSet::new()),
+                fresh_ticket: Mutex::new(None),
             }),
         }
     }
 
-    /// Whether this is a Cloud runner (enrolled key, no WorkOS session).
     pub fn is_runner(&self) -> bool {
         self.inner.runner.is_some()
     }
 
-    /// The runner identity (signing key + ids), in runner mode.
     pub fn runner_identity(&self) -> Option<Arc<crate::runner::RunnerIdentity>> {
         self.inner.runner.clone()
     }
@@ -396,9 +402,6 @@ impl Auth {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Like [`Auth::new`], but additionally probes `{edge}/health`: an edge running in
-    /// dev auth mode forces dev mode even when a client id is configured (matching the
-    /// edge's "bearer = user id" verification).
     pub async fn detect(mut config: AuthConfig) -> Self {
         if config.workos_client_id.is_some() {
             #[derive(Deserialize)]
@@ -427,17 +430,22 @@ impl Auth {
         Self::new(config)
     }
 
+    pub fn edge_url(&self) -> &str {
+        &self.inner.config.edge_url
+    }
+
     pub fn workos_enabled(&self) -> bool {
         self.inner.workos.is_some()
     }
 
-    /// True when construction loaded a parseable persisted WorkOS session.
-    /// The value stays true even if a later refresh revokes that session.
     pub fn loaded_workos_session(&self) -> bool {
         self.inner.loaded_workos_session
     }
 
-    /// Live auth status (current value + changes).
+    pub fn keeps_chats_local(&self) -> bool {
+        zeron_proto::keeps_chats_local(&self.inner.config.data_dir)
+    }
+
     pub fn watch_state(&self) -> watch::Receiver<AuthState> {
         self.inner.state_tx.subscribe()
     }
@@ -446,10 +454,6 @@ impl Auth {
         self.inner.state_tx.borrow().clone()
     }
 
-    /// The signed-in user id — the identity that scopes workspace rooms
-    /// (`ws3/{orgId}/{userId}`) and local storage (`orgs/{org}/{user}/`).
-    /// Dev mode mirrors the edge's dev-bearer parsing (`user@org` → `user`,
-    /// a bare token IS the user id). `None` = signed out (WorkOS only).
     pub fn user_id(&self) -> Option<String> {
         if let Some(runner) = &self.inner.runner {
             return Some(runner.user_id().to_string());
@@ -461,10 +465,6 @@ impl Auth {
         self.state().user().map(|u| u.id.clone())
     }
 
-    /// Current bearer. Network failures preserve the session and return
-    /// `TemporarilyUnavailable`; only absent/revoked credentials are `SignedOut`.
-    /// Dev mode: the configured user id. WorkOS: cached access token, refreshed when
-    /// it has under 30s left.
     pub async fn access_token(&self) -> Result<String, TokenError> {
         if self.inner.runner.is_some() {
             return self.runner_access_token().await;
@@ -478,9 +478,6 @@ impl Auth {
             return Ok(entry.token.clone());
         }
         let result = self.refresh(None).await;
-        // Sign-in/out may replace the session while a shared request is in
-        // flight. Report the current credentials, never a discarded response's
-        // `None` as a revocation of the replacement session.
         let _session = lock(&self.inner.sign_in);
         if lock(&self.inner.stored).is_none() {
             return Err(TokenError::SignedOut);
@@ -497,8 +494,6 @@ impl Auth {
             })
     }
 
-    /// Allow one fresh attempt after a connectivity hint or an explicit Retry.
-    /// Consumers still serialize on the refresh gate and share its outcome.
     pub fn retry_refresh(&self) {
         let mut retry = lock(&self.inner.refresh_retry);
         retry.generation = retry.generation.wrapping_add(1);
@@ -507,8 +502,6 @@ impl Auth {
         self.inner.retry_tx.send_replace(retry.generation);
     }
 
-    /// Sleep-until-near-expiry refresh loop so long-lived dials (relay, rooms) always
-    /// have a live token to present on reconnect. No-op task in dev mode.
     pub fn spawn_refresh_loop(&self) -> tokio::task::JoinHandle<()> {
         let auth = self.clone();
         tokio::spawn(async move {
@@ -532,11 +525,6 @@ impl Auth {
                     .unwrap_or(Duration::ZERO);
                 let wait = remaining.saturating_sub(TOKEN_SLACK);
                 if wait > Duration::ZERO {
-                    // Re-evaluate at least once a minute rather than parking
-                    // on one long timer: tokio timers ride the monotonic
-                    // clock, which excludes system suspend — a laptop waking
-                    // from sleep would otherwise wait the WHOLE original
-                    // duration again before noticing the (wall-expired) token.
                     let wait = wait.min(Duration::from_secs(60));
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => { continue; }
@@ -544,17 +532,10 @@ impl Auth {
                             if changed.is_err() { return; }
                             continue;
                         }
-                        // Wake: the cached token is almost certainly
-                        // wall-expired — refresh NOW so the reconnecting
-                        // rooms/relays dial with live credentials instead of
-                        // discovering staleness one 401 at a time.
                         _ = wake.recv() => {}
                     }
                 }
                 if auth.refresh(None).await.is_err() {
-                    // A failed refresh is usually the network, not WorkOS —
-                    // retry the moment connectivity returns (online bus)
-                    // instead of always waiting out the full pause.
                     while online.try_recv().is_ok() {}
                     let wait = lock(&auth.inner.refresh_retry)
                         .failure
@@ -572,30 +553,35 @@ impl Auth {
         })
     }
 
-    // -- sign-in flows ------------------------------------------------------
-
-    /// Begin a headed sign-in: returns the AuthKit authorize URL redirecting to our
-    /// loopback callback server (bound lazily on an ephemeral port).
     pub async fn start_sign_in(&self) -> Result<String, EngineError> {
-        if self.inner.workos.is_none() {
-            return Ok(String::new()); // dev mode: nothing to do (TS parity)
-        }
-        let port = self.ensure_loopback().await?;
-        Ok(self.begin_sign_in(&format!("http://127.0.0.1:{port}/callback")))
+        self.start_sign_in_with(SignInOptions::default()).await
     }
 
-    /// Begin a headless sign-in: the redirect is the edge's hosted paste-code page —
-    /// nothing ever redirects to this machine, so the browser can be anywhere.
+    pub async fn start_sign_in_with(&self, options: SignInOptions) -> Result<String, EngineError> {
+        if self.inner.workos.is_none() {
+            return Ok(String::new());
+        }
+        let port = self.ensure_loopback().await?;
+        Ok(self.begin_sign_in(&format!("http://127.0.0.1:{port}/callback"), options))
+    }
+
+    pub async fn access_token_with_expiry(&self) -> Result<(String, Option<i64>), TokenError> {
+        let token = self.access_token().await?;
+        let expires_at = jwt_claims(&token).and_then(|claims| claims.exp);
+        Ok((token, expires_at))
+    }
+
     pub fn start_headless_sign_in(&self) -> String {
         if self.inner.workos.is_none() {
             return String::new();
         }
         let edge = self.inner.config.edge_url.trim_end_matches('/');
-        self.begin_sign_in(&format!("{edge}/auth/cli/callback"))
+        self.begin_sign_in(
+            &format!("{edge}/auth/cli/callback"),
+            SignInOptions::default(),
+        )
     }
 
-    /// Finish a headless sign-in with the pasted `state.code` string. The state half
-    /// must match a sign-in started HERE (same CSRF discipline as the loopback flow).
     pub async fn complete_sign_in(&self, pasted: &str) -> Result<(), EngineError> {
         if self.inner.workos.is_none() {
             return Ok(());
@@ -615,13 +601,109 @@ impl Auth {
             ));
         };
         let result = self.exchange_code(code).await?;
-        self.finish_sign_in(result, generation)
+        self.finish_exchange(state, result, generation).await
+    }
+
+    pub fn on_fresh_ticket(&self, hook: FreshTicketHook) {
+        *lock(&self.inner.fresh_ticket) = Some(hook);
+    }
+
+    async fn run_fresh_ticket(&self, user_id: String) {
+        let hook = lock(&self.inner.fresh_ticket).clone();
+        if let Some(hook) = hook
+            && tokio::time::timeout(FRESH_TICKET_WAIT, hook(user_id)).await.is_err()
+        {
+            tracing::warn!("auth: what a fresh sign-in runs took too long; signing in anyway");
+        }
+    }
+
+    pub fn step_up(&self) -> Option<String> {
+        let mut slot = lock(&self.inner.step_up);
+        match slot.as_ref() {
+            Some((ticket, until)) if Instant::now() < *until => Some(ticket.clone()),
+            _ => {
+                *slot = None;
+                None
+            }
+        }
+    }
+
+    pub async fn start_step_up(&self) -> Result<String, EngineError> {
+        if self.inner.workos.is_none() || self.user_id().is_none() {
+            return Err(EngineError::Other("Sign in first".into()));
+        }
+        let port = self.ensure_loopback().await?;
+        let url = self.begin_sign_in(
+            &format!("http://127.0.0.1:{port}/callback"),
+            SignInOptions { fresh: true, ..SignInOptions::default() },
+        );
+        if let Some(state) = url.split("&state=").nth(1).and_then(|rest| rest.split('&').next()) {
+            lock(&self.inner.step_up_states).insert(state.to_owned());
+        }
+        Ok(url)
+    }
+
+    pub async fn delete_account(&self, confirm: &str) -> Result<(), DeleteAccountError> {
+        if self.user_id().is_none() {
+            return Err(DeleteAccountError::SignedOut);
+        }
+        let Some(ticket) = self.step_up() else {
+            return Err(DeleteAccountError::StepUpRequired);
+        };
+        let res = self
+            .authed_send(
+                reqwest::Method::DELETE,
+                "/auth/me",
+                Some(serde_json::json!({ "confirm": confirm, "stepUp": ticket })),
+            )
+            .await
+            .map_err(|e| DeleteAccountError::Offline(e.to_string()))?;
+        let status = res.status().as_u16();
+        if (200..300).contains(&status) {
+            *lock(&self.inner.step_up) = None;
+            let mut sign_in = lock(&self.inner.sign_in);
+            self.clear_session(&mut sign_in);
+            return Ok(());
+        }
+        let body: serde_json::Value = res.json().await.unwrap_or_default();
+        match (status, body["error"].as_str().unwrap_or_default()) {
+            (403, "step_up_required") => {
+                *lock(&self.inner.step_up) = None;
+                Err(DeleteAccountError::StepUpRequired)
+            }
+            (_, code) => Err(DeleteAccountError::Refused {
+                code: match code {
+                    "invalid" | "last_admin" | "busy" => code.to_owned(),
+                    _ => "upstream".to_owned(),
+                },
+                organization: body["organization"].as_str().map(str::to_owned),
+            }),
+        }
+    }
+
+    async fn finish_exchange(&self, state: &str, result: SignInResult, generation: u64) -> Result<(), EngineError> {
+        if lock(&self.inner.step_up_states).remove(state) {
+            if self.user_id().as_deref() != Some(result.user.id.as_str()) {
+                return Err(EngineError::Other("That was another account: sign in as the one using Zeron here".into()));
+            }
+            let fresh = result.step_up.is_some();
+            self.keep_step_up(result.step_up);
+            if fresh {
+                self.run_fresh_ticket(result.user.id).await;
+            }
+            return Ok(());
+        }
+        let (user, org_id) = self.commit_sign_in(result, generation)?;
+        self.run_fresh_ticket(user.id.clone()).await;
+        self.announce_sign_in(user, org_id, generation)
+    }
+
+    fn keep_step_up(&self, step_up: Option<(String, Duration)>) {
+        *lock(&self.inner.step_up) = step_up.map(|(ticket, ttl)| (ticket, Instant::now() + ttl.min(STEP_UP_TTL)));
     }
 
     pub fn sign_out(&self) {
         if self.is_runner() {
-            // A runner's identity is its enrolled key, not a session: there
-            // is nothing to sign out of (delete the Cloud device instead).
             tracing::info!("auth: sign-out ignored on a Cloud runner");
             return;
         }
@@ -632,6 +714,8 @@ impl Auth {
     fn clear_session(&self, sign_in: &mut SignInLifecycle) {
         sign_in.generation = sign_in.generation.wrapping_add(1);
         sign_in.pending.clear();
+        *lock(&self.inner.step_up) = None;
+        lock(&self.inner.step_up_states).clear();
         *lock(&self.inner.stored) = None;
         *lock(&self.inner.access) = None;
         self.retry_refresh();
@@ -641,8 +725,6 @@ impl Auth {
             .token_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
-
-    // -- organizations ------------------------------------------------------
 
     pub async fn list_orgs(&self) -> Result<Vec<OrgMembership>, EngineError> {
         if self.inner.workos.is_none() {
@@ -659,7 +741,6 @@ impl Auth {
         Ok(body.orgs)
     }
 
-    /// Create an org (the edge makes us its first admin member) and scope to it.
     pub async fn create_org(&self, name: &str) -> Result<(), EngineError> {
         if self.inner.workos.is_none() {
             return Ok(());
@@ -667,20 +748,36 @@ impl Auth {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Created {
-            organization_id: String,
+            organization_id: Option<String>,
         }
-        let created: Created = self
-            .authed_json(
+        let res = self
+            .authed_send(
                 reqwest::Method::POST,
                 "/auth/orgs",
                 Some(serde_json::json!({ "name": name })),
             )
             .await?;
-        self.select_org(&created.organization_id).await
+        let conflict = res.status() == reqwest::StatusCode::CONFLICT;
+        if !conflict && !res.status().is_success() {
+            return Err(EngineError::Other(format!(
+                "workspace request failed ({})",
+                res.status().as_u16()
+            )));
+        }
+        let created: Created = res.json().await.map_err(|e| {
+            EngineError::Other(format!("malformed response: {}", describe_http_error(e)))
+        })?;
+        match created.organization_id {
+            Some(organization_id) => self.select_org(&organization_id).await,
+            None if conflict => Err(EngineError::Other(
+                "your workspace is still being created — try again in a moment".into(),
+            )),
+            None => Err(EngineError::Other(
+                "malformed response: missing organizationId".into(),
+            )),
+        }
     }
 
-    /// Scope the session to an org: one refresh with `organizationId`; the state follows
-    /// the returned token's `org_id` claim.
     pub async fn select_org(&self, organization_id: &str) -> Result<(), EngineError> {
         if self.inner.workos.is_none() {
             return Ok(());
@@ -699,9 +796,7 @@ impl Auth {
         Ok(())
     }
 
-    // -- internals ----------------------------------------------------------
-
-    fn begin_sign_in(&self, redirect_uri: &str) -> String {
+    fn begin_sign_in(&self, redirect_uri: &str, options: SignInOptions) -> String {
         let state = uuid::Uuid::new_v4().to_string();
         {
             let mut sign_in = lock(&self.inner.sign_in);
@@ -713,16 +808,15 @@ impl Auth {
         }
         let client_id = self.inner.workos.clone().unwrap_or_default();
         format!(
-            "{}/user_management/authorize?response_type=code&client_id={}&redirect_uri={}&provider=authkit&state={}",
+            "{}/user_management/authorize?response_type=code&client_id={}&redirect_uri={}&provider=authkit&state={}{}",
             self.inner.config.workos_api_base.trim_end_matches('/'),
             url_encode(&client_id),
             url_encode(redirect_uri),
-            state
+            state,
+            options.query()
         )
     }
 
-    /// Consume a pending sign-in state and capture its cancellation generation.
-    /// `None` means unknown/expired (CSRF check).
     fn take_pending(&self, state: &str) -> Option<u64> {
         let mut sign_in = lock(&self.inner.sign_in);
         let now = Instant::now();
@@ -746,10 +840,19 @@ impl Auth {
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct StepUp {
+            token: String,
+            #[serde(default)]
+            expires_at: i64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Exchange {
             user: WireUser,
             access_token: String,
             refresh_token: String,
+            #[serde(default)]
+            step_up: Option<StepUp>,
         }
         let url = format!(
             "{}/auth/exchange",
@@ -794,13 +897,15 @@ impl Auth {
             },
             access_token: body.access_token,
             refresh_token: body.refresh_token,
+            step_up: body.step_up.filter(|s| !s.token.is_empty()).map(|s| {
+                let left_ms = s.expires_at - chrono::Utc::now().timestamp_millis();
+                let ttl = if s.expires_at > 0 { Duration::from_millis(left_ms.max(0) as u64) } else { STEP_UP_TTL };
+                (s.token, ttl)
+            }),
         })
     }
 
-    fn finish_sign_in(&self, result: SignInResult, generation: u64) -> Result<(), EngineError> {
-        // Serialize the final commit with sign-out. A callback can consume its
-        // OAuth state and spend time exchanging the code; if cancellation wins
-        // during that await, its old generation must never restore credentials.
+    fn commit_sign_in(&self, result: SignInResult, generation: u64) -> Result<(AuthUser, Option<String>), EngineError> {
         let sign_in = lock(&self.inner.sign_in);
         if sign_in.generation != generation {
             return Err(EngineError::Other(
@@ -808,6 +913,7 @@ impl Auth {
             ));
         }
         let org_id = jwt_claims(&result.access_token).and_then(|c| c.org_id);
+        self.keep_step_up(result.step_up.clone());
         *lock(&self.inner.access) = Some(AccessEntry::fresh(result.access_token));
         let session = StoredSession {
             refresh_token: result.refresh_token,
@@ -817,20 +923,27 @@ impl Auth {
         self.persist(Some(&session));
         *lock(&self.inner.stored) = Some(session);
         self.retry_refresh();
-        tracing::info!(email = %result.user.email, org = org_id.as_deref().unwrap_or("<none>"),
+        Ok((result.user, org_id))
+    }
+
+    fn announce_sign_in(&self, user: AuthUser, org_id: Option<String>, generation: u64) -> Result<(), EngineError> {
+        let sign_in = lock(&self.inner.sign_in);
+        if sign_in.generation != generation {
+            return Err(EngineError::Other(
+                "sign-in was canceled — start again from Zeron".into(),
+            ));
+        }
+        tracing::info!(email = %user.email, org = org_id.as_deref().unwrap_or("<none>"),
             "auth: signed in");
         self.inner
             .state_tx
-            .send_replace(state_for(result.user, org_id));
+            .send_replace(state_for(user, org_id));
         self.inner
             .token_tx
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
         Ok(())
     }
 
-    /// Refresh the session (single-flight). `organization_id` migrates the WorkOS
-    /// session to that org; routine refreshes keep the current scope. Returns the new
-    /// access token, `None` when signed out / the refresh could not run.
     async fn refresh(&self, organization_id: Option<&str>) -> Result<Option<String>, EngineError> {
         if organization_id.is_some() {
             return self.refresh_serialized(organization_id).await;
@@ -841,8 +954,6 @@ impl Auth {
                 flight.clone()
             } else {
                 let auth = self.clone();
-                // A room's connect timeout must not cancel a rotating refresh
-                // token exchange that sibling rooms are also waiting for.
                 let task = tokio::spawn(async move {
                     let result = auth
                         .refresh_serialized(None)
@@ -864,15 +975,7 @@ impl Auth {
         flight.await.map_err(EngineError::Other)
     }
 
-    /// Shutdown: wait (bounded) for a token refresh already in flight, then
-    /// let no other start in this process. A refresh token is single-use; a
-    /// process that quits mid-exchange lets the next engine spend the same
-    /// token, and the loser of that race deletes the shared session file.
     pub async fn quiesce_refresh(&self, limit: std::time::Duration) {
-        // Set while holding the gate (when it's had in time): a refresh
-        // queued behind the in-flight one then sees the flag, never a window
-        // between our release and the store. Later ones answer "no token" at
-        // once, never waiting (shutdown's own flushes may ask for a bearer).
         let gate = tokio::time::timeout(limit, self.inner.refresh_gate.lock()).await;
         self.inner
             .refresh_quiesced
@@ -894,7 +997,6 @@ impl Auth {
         {
             return Ok(None);
         }
-        // Re-check under the gate: the refresh we queued behind may have done the work.
         if organization_id.is_none()
             && let Some(entry) = &*lock(&self.inner.access)
             && entry.remaining() > TOKEN_SLACK
@@ -903,7 +1005,6 @@ impl Auth {
         }
         let generation = {
             let retry = lock(&self.inner.refresh_retry);
-            // An explicit org switch must not reuse another scope's error.
             if organization_id.is_none()
                 && let Some(failure) = &retry.failure
                 && !failure.remaining().is_zero()
@@ -914,13 +1015,16 @@ impl Auth {
         };
         let result = self.refresh_locked(organization_id).await;
         let mut retry = lock(&self.inner.refresh_retry);
-        // A Retry/sign-in/sign-out during the request invalidates its cooldown.
         if retry.generation == generation {
             match &result {
                 Err(err) if organization_id.is_none() => {
                     retry.failures = retry.failures.saturating_add(1);
-                    let backoff =
-                        REFRESH_RETRY_BASE.saturating_mul(1 << (retry.failures - 1).min(8));
+                    let base = if self.inner.runner.is_some() {
+                        RUNNER_RETRY_BASE
+                    } else {
+                        REFRESH_RETRY_BASE
+                    };
+                    let backoff = base.saturating_mul(1 << (retry.failures - 1).min(8));
                     let jitter =
                         Duration::from_millis(u64::from(uuid::Uuid::new_v4().as_bytes()[0]));
                     let delay = if self.runner_rejected() {
@@ -947,7 +1051,6 @@ impl Auth {
         result
     }
 
-    /// Called only while holding the gate, including org-scoped refreshes.
     async fn refresh_locked(
         &self,
         organization_id: Option<&str>,
@@ -989,8 +1092,6 @@ impl Auth {
         let res = match res {
             Ok(res) => res,
             Err(err) => {
-                // Network failure is transient: keep the session, but surface the
-                // error so the background loop applies its retry delay.
                 return Err(EngineError::Other(format!(
                     "could not reach the edge during refresh: {}",
                     describe_http_error(err)
@@ -1008,11 +1109,6 @@ impl Auth {
             {
                 return Ok(None);
             }
-            // Timeouts/rate limits are retryable. Other 4xx responses mean a
-            // rejected refresh (revoked session,
-            // deleted user) — it can NEVER succeed again. Degrade to SignedOut so every
-            // downstream retry loop quiets down. (Org-switch refreshes are exempt: a 4xx
-            // there means "not a member", not a dead session.)
             tracing::warn!(
                 status,
                 "auth: refresh rejected — session revoked; signing out"
@@ -1056,7 +1152,7 @@ impl Auth {
                     session.org_id = org_id.clone();
                     (session.user.clone(), changed)
                 }
-                None => return Ok(None), // signed out mid-refresh
+                None => return Ok(None),
             }
         };
         self.persist(lock(&self.inner.stored).as_ref());
@@ -1069,10 +1165,6 @@ impl Auth {
         Ok(Some(tokens.access_token))
     }
 
-    /// Runner bearer: cached runner JWT, else a signed `/runner/token`
-    /// through the shared single-flight refresh. A definitive rejection
-    /// (deleted/revoked device) reads as `SignedOut`; everything else is
-    /// `TemporarilyUnavailable`.
     async fn runner_access_token(&self) -> Result<String, TokenError> {
         let fresh = || {
             lock(&self.inner.access)
@@ -1097,8 +1189,6 @@ impl Auth {
         }
     }
 
-    /// `POST {edge}/runner/token {orgId, userId, deviceId, ts, sig}` →
-    /// `{accessToken, expiresAt}`. Called only under the refresh gate.
     async fn refresh_runner_locked(
         &self,
         runner: &crate::runner::RunnerIdentity,
@@ -1129,11 +1219,10 @@ impl Auth {
                 })?;
             let status = res.status().as_u16();
             if res.status().is_success() {
+                crate::wake_trace::mark(crate::wake_trace::Stage::Token);
                 break res;
             }
             let body = crate::runner::EdgeErrorBody::read(res).await;
-            // Replay fence: our ts lagged the last accepted one (clock
-            // stepped back across a restart). Retry once with a fresh ts.
             if body.error == "stale" && attempt == 1 {
                 continue;
             }
@@ -1176,8 +1265,6 @@ impl Auth {
         {
             tracing::info!("auth: runner credentials accepted again");
         }
-        // TTL: the JWT's own lifetime when it has one (skew-immune); else the
-        // edge's `expiresAt` (dev-mode bearers are not JWTs).
         let jwt_ttl = jwt_claims(&token.access_token).and_then(|c| match (c.exp, c.iat) {
             (Some(exp), Some(iat)) if exp > iat => Some(Duration::from_secs((exp - iat) as u64)),
             _ => None,
@@ -1201,8 +1288,6 @@ impl Auth {
         self.inner.config.data_dir.join("session.json")
     }
 
-    /// Persist (0600) or remove the stored session. Never panics: a disk error degrades
-    /// to a logged warning, not a crash mid-refresh.
     fn persist<S: std::borrow::Borrow<StoredSession>>(&self, session: Option<S>) {
         let path = self.session_file();
         let outcome = match session {
@@ -1225,22 +1310,7 @@ impl Auth {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<T, EngineError> {
-        let token = self.access_token().await?;
-        let url = format!(
-            "{}{}",
-            self.inner.config.edge_url.trim_end_matches('/'),
-            path
-        );
-        let mut req = self.inner.http.request(method, &url).bearer_auth(token);
-        if let Some(body) = body {
-            req = req.json(&body);
-        }
-        let res = req.send().await.map_err(|e| {
-            EngineError::Other(format!(
-                "the edge is unreachable: {}",
-                describe_http_error(e)
-            ))
-        })?;
+        let res = self.authed_send(method, path, body).await?;
         if !res.status().is_success() {
             return Err(EngineError::Other(format!(
                 "workspace request failed ({})",
@@ -1252,9 +1322,30 @@ impl Auth {
         })
     }
 
-    // -- loopback callback server ------------------------------------------
+    async fn authed_send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response, EngineError> {
+        let token = self.access_token().await?;
+        let url = format!(
+            "{}{}",
+            self.inner.config.edge_url.trim_end_matches('/'),
+            path
+        );
+        let mut req = self.inner.http.request(method, &url).bearer_auth(token);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        req.send().await.map_err(|e| {
+            EngineError::Other(format!(
+                "the edge is unreachable: {}",
+                describe_http_error(e)
+            ))
+        })
+    }
 
-    /// Bind the loopback callback listener (idempotent); returns its port.
     async fn ensure_loopback(&self) -> Result<u16, EngineError> {
         let mut slot = self.inner.loopback.lock().await;
         if let Some(port) = *slot {
@@ -1280,11 +1371,10 @@ struct SignInResult {
     user: AuthUser,
     access_token: String,
     refresh_token: String,
+    step_up: Option<(String, Duration)>,
 }
 
 fn state_for(user: AuthUser, org_id: Option<String>) -> AuthState {
-    // Every user must belong to an organization before the product opens up; an org-less
-    // session is `NeedsOrganization`, which the UI gates on.
     match org_id {
         Some(org_id) => AuthState::SignedIn {
             user,
@@ -1294,8 +1384,21 @@ fn state_for(user: AuthUser, org_id: Option<String>) -> AuthState {
     }
 }
 
-/// The relay/room token seam: `Auth` IS a [`zeron_rpc::TokenSource`], so the host relay
-/// and link cache always dial with a fresh bearer after refreshes.
+struct SessionBearer(Auth);
+
+#[async_trait::async_trait]
+impl zeron_rpc::TokenSource for SessionBearer {
+    async fn token(&self) -> Result<String, TokenError> {
+        self.0.access_token().await
+    }
+}
+
+impl Auth {
+    pub fn session_bearer(&self) -> Arc<dyn zeron_rpc::TokenSource> {
+        Arc::new(SessionBearer(self.clone()))
+    }
+}
+
 #[async_trait::async_trait]
 impl zeron_rpc::TokenSource for Auth {
     async fn token(&self) -> Result<String, TokenError> {
@@ -1309,10 +1412,6 @@ impl zeron_rpc::TokenSource for Auth {
         Some(self.inner.token_tx.subscribe())
     }
 }
-
-// ---------------------------------------------------------------------------
-// Loopback HTTP (hand-rolled: no HTTP server dependency in the engine)
-// ---------------------------------------------------------------------------
 
 async fn loopback_loop(listener: tokio::net::TcpListener, inner: Weak<AuthInner>) {
     loop {
@@ -1332,7 +1431,6 @@ async fn handle_loopback_conn(
     mut stream: tokio::net::TcpStream,
     auth: Auth,
 ) -> Result<(), std::io::Error> {
-    // Read the request head (bounded; we only need the request line).
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     loop {
@@ -1371,7 +1469,7 @@ async fn handle_loopback_conn(
         match (code, state) {
             (Some(code), Some(state)) => match auth.take_pending(state) {
                 Some(generation) => match auth.exchange_code(code).await {
-                    Ok(result) => match auth.finish_sign_in(result, generation) {
+                    Ok(result) => match auth.finish_exchange(state, result, generation).await {
                         Ok(()) => (
                             "200 OK",
                             page("Signed in. You can close this tab and return to Zeron."),
@@ -1411,10 +1509,6 @@ fn page(message: &str) -> String {
     format!("<html><body style='font-family:sans-serif;padding:2rem'>{message}</body></html>")
 }
 
-// ---------------------------------------------------------------------------
-// Small utilities (JWT claims, base64url, URL encoding, 0600 writes)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Default, Deserialize)]
 struct JwtClaims {
     #[serde(default)]
@@ -1425,8 +1519,6 @@ struct JwtClaims {
     org_id: Option<String>,
 }
 
-/// Decode (without verifying — the edge verifies) the JWT payload claims. Total: a
-/// malformed token yields `None`, never a panic.
 fn jwt_claims(token: &str) -> Option<JwtClaims> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64url_decode(payload)?;
@@ -1502,7 +1594,6 @@ fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Write a file readable only by the owner (0600). On non-unix targets a plain write.
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -1514,7 +1605,6 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
             .truncate(true)
             .mode(0o600)
             .open(path)?;
-        // An existing file keeps its old mode through OpenOptions — enforce 0600 anyway.
         file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         file.write_all(bytes)
     }
@@ -1587,7 +1677,6 @@ mod tests {
     #[test]
     fn base64url_round_trips_jwt_payload() {
         let payload = br#"{"exp":100,"iat":40,"org_id":"org_1"}"#;
-        // Standard base64url without padding (as JWTs use).
         let encoded = {
             const ALPHABET: &[u8] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -1648,7 +1737,6 @@ mod tests {
                 "orgId": "org_1",
             })
         );
-        // The proto type itself round-trips the emitted value.
         let parsed: zeron_proto::AuthState = serde_json::from_value(value).expect("proto parse");
         assert!(matches!(parsed, zeron_proto::AuthState::SignedIn { .. }));
         assert_eq!(

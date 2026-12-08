@@ -1,5 +1,14 @@
 //! Explicit owned-server enrollment and live session access. Normal local app
 //! startup never reads this registry or connects to an enrolled machine.
+//!
+//! The `grant-*` commands maintain the engine's per-project workspace grants
+//! (`{data_dir}/ipc-grants.json`): a grant bearer is served scoped and
+//! default-deny — the remote engine admits only the workspace file methods
+//! for the spaces the grant names (plus read-only engine probes) and refuses
+//! every other method, terminals and project actions included
+//! (crates/rpc/src/grants.rs, REMOTE-002). Enforcement lives on the engine,
+//! not in the client. Revoking a grant affects new sessions: an already
+//! connected grant session keeps its scope until it reconnects.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -7,45 +16,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
-use clap::Subcommand;
+pub use zeron_cli::ServerCommand;
 use serde_json::{Value, json};
 use zeron_rpc::ssh::{SshConnection, SshEndpoint, connect_ssh};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const RECORD_LIMIT: u64 = 32 * 1024;
 
-#[derive(Subcommand)]
-pub enum ServerCommand {
-    /// Verify an engine over SSH, then save a named enrollment (never its token).
-    Add {
-        name: String,
-        /// An existing SSH host alias or USER@HOST. Host keys must already be trusted.
-        host: String,
-        /// Local owner-only file containing the REMOTE engine's current IPC bearer.
-        #[arg(long, value_name = "REMOTE_IPC_TOKEN_FILE")]
-        remote_ipc_token_file: PathBuf,
-        #[arg(long, default_value_t = 22)]
-        ssh_port: u16,
-        #[arg(long, default_value_t = 27654)]
-        ipc_port: u16,
-        #[arg(long)]
-        known_hosts: Option<PathBuf>,
-        #[arg(long)]
-        identity: Option<PathBuf>,
-    },
-    /// List saved servers without making any network connection.
-    List,
-    /// Verify a saved server is reachable and still has the enrolled identity.
-    Status { name: String },
-    /// Read a saved server's current agent sessions, then disconnect.
-    Sessions { name: String },
-    /// Maintain a live session monitor. Ctrl-C or removing the enrollment disconnects.
-    Connect { name: String },
-    /// Disconnect live monitors without forgetting the server or deleting keys.
-    Disconnect { name: String },
-    /// Remove local enrollment and disconnect live monitors; does not delete SSH keys.
-    Remove { name: String },
-}
 
 struct Registry {
     root: PathBuf,
@@ -440,7 +417,128 @@ async fn run_inner(command: ServerCommand, data_dir: &Path) -> anyhow::Result<()
             print(&json!({"name":name, "sessions":result?, "observedAtMs":now_ms()?}))
         }
         ServerCommand::Connect { name } => monitor(&registry, &name).await,
+        ServerCommand::GrantAdd { name, space } => {
+            run_grants(
+                data_dir,
+                GrantsOp::Add {
+                    name: &name,
+                    space: &space,
+                    rename: None,
+                },
+            )
+            .await
+        }
+        ServerCommand::GrantList => run_grants(data_dir, GrantsOp::List).await,
+        ServerCommand::GrantRevoke { names } => {
+            run_grants(data_dir, GrantsOp::Revoke { names: &names }).await
+        }
     }
+}
+
+enum GrantsOp<'a> {
+    Add {
+        name: &'a str,
+        space: &'a str,
+        rename: Option<&'a str>,
+    },
+    List,
+    Revoke {
+        names: &'a [String],
+    },
+}
+
+/// Local maintenance of the engine's `{data_dir}/ipc-grants.json` (the engine
+/// reads it on every IPC handshake; no restart is needed). Grant bearers are
+/// secrets: only a freshly created one is printed, existing ones are listed
+/// as short hints.
+async fn run_grants(data_dir: &Path, op: GrantsOp<'_>) -> anyhow::Result<()> {
+    let path = zeron_rpc::grants::grants_path(data_dir);
+    let mut file = zeron_rpc::grants::read_grants(&path)?.unwrap_or(zeron_rpc::grants::GrantsFile {
+        format_version: zeron_rpc::grants::GRANTS_FORMAT_VERSION,
+        grants: Vec::new(),
+    });
+    let mut created: Option<String> = None;
+    let mut revoked = 0usize;
+    match &op {
+        GrantsOp::Add { name, space, rename } => {
+            let name = name.trim();
+            ensure!(!name.is_empty(), "grant name must not be empty");
+            ensure!(!space.trim().is_empty(), "grant space must not be empty");
+            let rename = rename.map(str::trim).filter(|target| !target.is_empty());
+            let existing = file.grants.iter().find(|grant| grant.name == name);
+            ensure!(existing.is_some() || rename.is_none(), "new grants cannot carry --rename");
+            ensure!(
+                rename.is_none_or(|target| {
+                    target == name
+                        || !file.grants.iter().any(|grant| grant.name == target)
+                }),
+                "grant name already exists"
+            );
+            if let Some(old) = file.grants.iter_mut().find(|grant| grant.name == name) {
+                if !old.space_ids.iter().any(|granted| granted == space) {
+                    old.space_ids.push(space.to_string());
+                }
+                if let Some(target) = rename {
+                    old.name = target.to_string();
+                }
+            } else {
+                let token = zeron_rpc::ipc_auth::generate_token()?;
+                file.grants.push(zeron_rpc::grants::GrantRecord {
+                    name: name.to_string(),
+                    token: token.clone(),
+                    space_ids: vec![space.to_string()],
+                });
+                created = Some(token);
+            }
+        }
+        GrantsOp::List => {}
+        GrantsOp::Revoke { names } => {
+            ensure!(!names.is_empty(), "revoke needs at least one --name");
+            let before = file.grants.len();
+            file.grants.retain(|grant| !names.iter().any(|name| name == &grant.name));
+            revoked = before - file.grants.len();
+        }
+    }
+    zeron_rpc::grants::write_grants(&path, &file)?;
+    match op {
+        GrantsOp::Add { name, rename, .. } => {
+            let record = file
+                .grants
+                .iter()
+                .find(|grant| rename.is_some_and(|target| grant.name == target) || grant.name == name)
+                .context("grant record missing after write")?;
+            print(&json!({
+                "status": if created.is_some() { "grantCreated" } else { "grantUpdated" },
+                "name": record.name,
+                "spaceIds": record.space_ids,
+                "tokenHint": hint(&record.token),
+                "token": created,
+                "note": "bearer may call only the workspace file methods of these spaces (plus read-only engine probes); terminals, project actions and everything else are refused",
+            }))
+        }
+        GrantsOp::List => {
+            file.grants.sort_by(|a, b| a.name.cmp(&b.name));
+            print(&json!({
+                "status": "ok",
+                "path": path,
+                "grants": file.grants.iter().map(|grant| json!({
+                    "name": grant.name,
+                    "spaceIds": grant.space_ids,
+                    "tokenHint": hint(&grant.token),
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        GrantsOp::Revoke { names } => print(&json!({
+            "status": if revoked > 0 { "grantsRevoked" } else { "noop" },
+            "requested": names,
+            "revoked": revoked,
+            "note": "revocation applies to new sessions: a grant session already connected keeps its scope until it reconnects",
+        })),
+    }
+}
+
+fn hint(token: &str) -> String {
+    format!("{}…", &token[..6])
 }
 
 async fn monitor(registry: &Registry, name: &str) -> anyhow::Result<()> {
@@ -675,5 +773,89 @@ mod tests {
         fs::write(&target, "sk-provider-shaped-fixture").unwrap();
         let error = token(&target).unwrap_err().to_string();
         assert!(!error.contains("sk-provider-shaped-fixture"));
+    }
+
+    #[tokio::test]
+    async fn grants_add_list_and_revoke_keeps_bearers_out_of_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = zeron_rpc::grants::grants_path(dir.path());
+        let _ = run_grants(
+            dir.path(),
+            GrantsOp::Add {
+                name: "desk",
+                space: "space-1",
+                rename: None,
+            },
+        )
+        .await
+        .unwrap();
+        let _ = run_grants(
+            dir.path(),
+            GrantsOp::Add {
+                name: "desk",
+                space: "space-2",
+                rename: None,
+            },
+        )
+        .await
+        .unwrap();
+        let _ = run_grants(
+            dir.path(),
+            GrantsOp::Add {
+                name: "lab",
+                space: "space-3",
+                rename: None,
+            },
+        )
+        .await
+        .unwrap();
+        let file = zeron_rpc::grants::read_grants(&path)
+            .unwrap()
+            .expect("grants written");
+        assert_eq!(file.grants.len(), 2);
+        let desk = file.grants.iter().find(|g| g.name == "desk").unwrap();
+        assert_eq!(desk.space_ids, vec!["space-1", "space-2"]);
+        assert_eq!(
+            zeron_rpc::grants::read_grants(&path).unwrap(),
+            Some(file.clone())
+        );
+
+        let _ = run_grants(
+            dir.path(),
+            GrantsOp::Revoke {
+                names: &["desk".to_string(), "ghost".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+        let file = zeron_rpc::grants::read_grants(&path).unwrap().unwrap();
+        assert_eq!(file.grants.len(), 1);
+        assert_eq!(file.grants[0].name, "lab");
+
+        // An unreadable grants file must not be silently replaced.
+        fs::write(&path, "{\"formatVersion\":99,\"grants\":[]}").unwrap();
+        assert!(
+            run_grants(
+                dir.path(),
+                GrantsOp::Add {
+                    name: "late",
+                    space: "space-9",
+                    rename: None,
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"formatVersion\":99,\"grants\":[]}");
+        assert!(
+            run_grants(
+                dir.path(),
+                GrantsOp::Revoke {
+                    names: &["lab".to_string()]
+                },
+            )
+            .await
+            .is_err()
+        );
     }
 }

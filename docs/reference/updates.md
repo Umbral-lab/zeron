@@ -12,6 +12,8 @@ is a decision somebody made.
 | Harness CLI update polls (engine worker: startup pass, periodic re-check, wake on an outside binary change or a Settings view opening) | `ZERON_UPDATE_CHECKS` | Off. |
 | Agent model discovery when nobody asked (app start, a settings page loading): starts the installed agent CLI, which contacts its provider | `ZERON_AGENT_DISCOVERY` | Off. |
 | Agent model discovery you ask for: opening the model picker, the refresh button, running a chat | You. | Always available. |
+| Hosted model list (`{edge}/models/v1.json`: labels, order and defaults for agent model rows) | `ZERON_EDGE_URL` set explicitly | Off: the rows come from the agent CLI or the built-in list. |
+| Crash and error reports to `{edge}/telemetry/errors` (engine and mobile client) | `ZERON_ERROR_REPORTING`; `ZERON_DISABLE_ERROR_REPORTING=1` still turns it off | Off: nothing is spooled or sent. |
 | Service applies a found update and restarts in a quiet window | `ZERON_AUTO_UPDATE=1`, managed installs only | Off. |
 | Desktop installs a found update on quit | `ZERON_AUTO_UPDATE=0` turns it off | On. |
 
@@ -28,6 +30,9 @@ what is already known locally. Explicit actions — "Check for Updates…",
 CLI — are your request, not the app's, and work with the background check
 off. Consent is read once when the checker starts, so a value exported in the service
 environment or the desktop session is the one that counts for that process.
+`zeron daemon install` bakes `ZERON_UPDATE_CHECKS`, `ZERON_AGENT_DISCOVERY` and
+the error reporting switches from the install shell into the service unit (as it does for the other
+`ZERON_*` overrides); you can also set them in `~/.zeron/env`.
 
 Agent CLIs (Claude Code, Codex and the others) are third-party programs that
 contact their provider when they start. Zeron starts one to list its models only
