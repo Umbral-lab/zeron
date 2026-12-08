@@ -5455,7 +5455,12 @@ mod tests {
         assert!(windows_version_files_complete_for_release(&pkg, "0.2.139", true));
         assert!(!windows_version_files_complete(&pkg));
         assert!(!windows_version_files_complete_for_release(&pkg, current_version(), true));
-        assert!(!windows_version_files_complete_for_release(&pkg, "0.3.24", true));
+        // The 0.3.24 cutoff is pinned against explicit running versions, not
+        // the crate version: legacy is allowed only for a strictly older
+        // release at or below the cutoff.
+        assert!(!windows_version_files_complete_for_release_from(&pkg, "0.3.24", "0.3.24", true));
+        assert!(windows_version_files_complete_for_release_from(&pkg, "0.3.24", "0.3.25", true));
+        assert!(!windows_version_files_complete_for_release_from(&pkg, "0.3.25", "0.3.26", true));
 
         // An unlisted extra plugin folder in `plugins-builtin/` is REJECTED even under AllowLegacy.
         std::fs::create_dir_all(pkg.join("plugins-builtin/unlisted")).unwrap();
