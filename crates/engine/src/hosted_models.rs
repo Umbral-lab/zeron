@@ -19,7 +19,6 @@ const MAX_DESCRIPTION: usize = 200;
 pub const TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(30 * 60);
 const TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_EDGE: &str = "https://edge.zeron.sh";
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -340,14 +339,26 @@ pub struct HostedModels {
 
 impl HostedModels {
     pub fn for_engine(data_dir: &Path) -> Arc<Self> {
-        let edge = std::env::var("ZERON_EDGE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_EDGE.into());
-        let url = list_url(&edge);
-        if url.is_none() {
-            tracing::info!(%edge, "Hosted model list off: edge is not HTTPS on zeron.sh");
-        }
+        Self::from_configured_edge(data_dir, std::env::var("ZERON_EDGE_URL").ok().as_deref())
+    }
+
+    /// The hosted list is fetched only from an edge the user configured with
+    /// `ZERON_EDGE_URL`. Without one there is no list URL, so model rows are
+    /// never decorated from a vendor server and nothing is requested.
+    fn from_configured_edge(data_dir: &Path, edge: Option<&str>) -> Arc<Self> {
+        let url = match edge.map(str::trim).filter(|edge| !edge.is_empty()) {
+            None => {
+                tracing::info!("Hosted model list off: no edge configured (ZERON_EDGE_URL)");
+                None
+            }
+            Some(edge) => {
+                let url = list_url(edge);
+                if url.is_none() {
+                    tracing::info!(%edge, "Hosted model list off: edge is not HTTPS on zeron.sh");
+                }
+                url
+            }
+        };
         Self::new(data_dir, url, false)
     }
 

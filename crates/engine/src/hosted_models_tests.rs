@@ -310,6 +310,24 @@ fn the_staging_list_on_the_edge_is_valid() {
     assert_eq!(models.iter().filter(|m| m.default).count(), 1);
 }
 
+#[tokio::test]
+async fn without_a_configured_edge_the_list_is_never_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    for edge in [None, Some(""), Some("  ")] {
+        let hosted = HostedModels::from_configured_edge(dir.path(), edge);
+        assert!(hosted.url.is_none() && hosted.client.is_none(), "{edge:?}");
+        let rows = hosted.apply(HarnessId::ClaudeCode, catalog(), None, Source::BuiltIn);
+        assert_eq!(ids(&rows), ids(&catalog()));
+        assert!(!hosted.state.lock().unwrap().fetching, "{edge:?}: a fetch was started");
+        assert_eq!(hosted.fetch().await, Err("no list URL".into()));
+    }
+    let configured = HostedModels::from_configured_edge(dir.path(), Some("https://edge.zeron.sh"));
+    assert_eq!(
+        configured.url.as_deref(),
+        Some("https://edge.zeron.sh/models/v1.json")
+    );
+}
+
 #[test]
 fn only_https_on_zeron_sh_may_serve_the_list() {
     for (edge, url) in [
