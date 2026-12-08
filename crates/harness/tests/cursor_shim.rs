@@ -1,5 +1,3 @@
-//! Execute the production JavaScript shim with a synthetic SDK. A shell shim
-//! cannot catch Node dropping buffered stdout during process.exit().
 use std::process::Stdio;
 
 async fn run_shim(sdk: &str, mode: &str) -> std::process::Output {
@@ -129,7 +127,6 @@ impl SessionFixture {
     ) -> (tokio::process::Child, tokio::process::ChildStdin, Frames) {
         self.spawn(prompt, resume, mcp, false).await
     }
-    /// The SDK's native steering path alone, without text preemption.
     async fn start_native(
         &self,
         prompt: &str,
@@ -142,6 +139,14 @@ impl SessionFixture {
         prompt: &str,
         resume: bool,
         mcp: serde_json::Value,
+        native_only: bool,
+    ) -> (tokio::process::Child, tokio::process::ChildStdin, Frames) {
+        let frame = serde_json::json!({"op":"run","prompt":prompt,"cwd":self.dir.path(),"resume":resume.then_some("agent-fixture"),"mcp":mcp});
+        self.spawn_frame(frame, native_only).await
+    }
+    async fn spawn_frame(
+        &self,
+        frame: serde_json::Value,
         native_only: bool,
     ) -> (tokio::process::Child, tokio::process::ChildStdin, Frames) {
         use tokio::io::AsyncWriteExt;
@@ -160,7 +165,6 @@ impl SessionFixture {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let lines = Frames::new(child.stdout.take().unwrap());
-        let frame = serde_json::json!({"op":"run","prompt":prompt,"cwd":self.dir.path(),"resume":resume.then_some("agent-fixture"),"mcp":mcp});
         stdin
             .write_all(format!("{frame}\n").as_bytes())
             .await
@@ -168,7 +172,6 @@ impl SessionFixture {
         (child, stdin, lines)
     }
 }
-/// A shim's stdout, one JSON frame per line.
 struct Frames {
     lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     started: bool,
@@ -185,8 +188,6 @@ impl Frames {
         self.lines.next_line().await
     }
 }
-/// The next frame, within 5 s. A shim's first frame also waits for `node`
-/// to start, which alone has taken over 5 s on Windows CI runners.
 async fn frame(lines: &mut Frames) -> serde_json::Value {
     let bound = if lines.started { 5 } else { 30 };
     lines.started = true;
@@ -217,7 +218,11 @@ async fn stress_100_interrupted_sessions_recover_without_losing_history_or_repla
     );
     assert_eq!(frame(&mut lines).await["status"], "finished");
     finish(&mut child, stdin).await;
-    for round in 0..100 {
+    let rounds: usize = std::env::var("ZERON_STRESS_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    for round in 0..rounds {
         let mode = round % 7;
         let prompt = match mode {
             3 => "send-error",
@@ -266,11 +271,11 @@ async fn stress_100_interrupted_sessions_recover_without_losing_history_or_repla
             .unwrap()
             .lines()
             .count(),
-        201,
+        2 * rounds + 1,
         "recovery must not send any unrequested prompts"
     );
     println!(
-        "stress: 100 crashed/disconnected/cancelled/errored sessions, 100 successful same-session recoveries, zero history loss"
+        "stress: {rounds} crashed/disconnected/cancelled/errored sessions, {rounds} successful same-session recoveries, zero history loss"
     );
 }
 
@@ -559,13 +564,42 @@ async fn mcp_injection_reaches_sdk_on_create_and_resume_with_fresh_identity() {
             options["mcpServers"]["zeron"]["env"]["ZERON_IPC_PORT"],
             "27699"
         );
-        // Never "project"/"all": the SDK skips MCP approvals, so a repo's
-        // .cursor/mcp.json would run unprompted.
         assert_eq!(
             options["settingSources"],
             serde_json::json!(["user", "team", "mdm", "plugins"])
         );
     }
+}
+
+#[tokio::test]
+async fn plugin_mcp_servers_reach_the_sdk_beside_zeron() {
+    let fixture = SessionFixture::new();
+    let run = serde_json::json!({
+        "op": "run", "prompt": "normal", "cwd": fixture.dir.path(), "resume": null,
+        "mcp": { "name": "zeron", "command": "/opt/zeron", "args": ["mcp"], "env": {} },
+        "extraMcp": [{
+            "name": "plugin-focus", "command": "/data/plugins/.loaded/focus/0123/bin/server",
+            "args": ["--stdio"], "env": { "FOCUS": "1" },
+        }],
+    });
+    let (mut child, stdin, mut lines) = fixture.spawn_frame(run, false).await;
+    assert_eq!(frame(&mut lines).await["ev"], "ready");
+    assert_eq!(frame(&mut lines).await["ev"], "text");
+    assert_eq!(frame(&mut lines).await["status"], "finished");
+    finish(&mut child, stdin).await;
+    let options: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.dir.path().join("mcp-options.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(options["mcpServers"]["zeron"]["command"], "/opt/zeron");
+    let plugin = &options["mcpServers"]["plugin-focus"];
+    assert_eq!(plugin["type"], "stdio");
+    assert_eq!(
+        plugin["command"],
+        "/data/plugins/.loaded/focus/0123/bin/server"
+    );
+    assert_eq!(plugin["args"], serde_json::json!(["--stdio"]));
+    assert_eq!(plugin["env"]["FOCUS"], "1");
 }
 
 #[tokio::test]
@@ -693,8 +727,6 @@ async fn newer_steers_submit_while_earlier_delivery_is_unacknowledged() {
     let fixture = SessionFixture::new();
     let (mut child, mut stdin, mut lines) = fixture.start_native("native-concurrent").await;
     while frame(&mut lines).await["ev"] != "text" {}
-    // Wait for each submission before sending the next. This is not a single
-    // stdin burst: none of the delivery promises resolves until all three arrive.
     for i in 0..3 {
         stdin
             .write_all(format!("{{\"op\":\"steer\",\"prompt\":\"message-{i}\"}}\n").as_bytes())
@@ -753,10 +785,6 @@ async fn concurrent_boundary_race_retries_only_undelivered_input() {
     assert_eq!(prompts.lines().last().unwrap(), r#""mixed-0""#);
 }
 
-/// Cursor's native steer lands only at a step boundary, so a plain text
-/// answer would finish first. With no tool running, a steer cancels the
-/// streaming run and continues as the next turn in the same process: the
-/// cancelled run reports no turn end and its late output never leaks.
 #[tokio::test]
 async fn steer_during_text_preempts_the_run_and_continues_immediately() {
     use tokio::io::AsyncWriteExt;
@@ -781,8 +809,6 @@ async fn steer_during_text_preempts_the_run_and_continues_immediately() {
     assert!(prompts.lines().last().unwrap().contains("preempt-me"));
 }
 
-/// A model switch runs from its own message's send on the live agent: the
-/// messages sent before it never ride the new model, and those after it do.
 #[tokio::test]
 async fn a_model_switch_names_its_model_from_its_own_send_on() {
     use tokio::io::AsyncWriteExt;
@@ -842,7 +868,6 @@ async fn a_model_switch_names_its_model_from_its_own_send_on() {
 }
 
 impl SessionFixture {
-    /// [`Self::start`] with extra fields on the first frame.
     async fn start_frame(
         &self,
         prompt: &str,
@@ -884,7 +909,6 @@ impl SessionFixture {
     }
 }
 
-/// Frames up to and including the turn's terminal one.
 async fn turn_frames(lines: &mut Frames) -> Vec<serde_json::Value> {
     let mut frames = Vec::new();
     loop {
@@ -918,7 +942,6 @@ async fn a_reply_that_is_only_a_transport_dump_fails_the_turn() {
         "Error: ConnectError: [unavailable] upstream connect error"
     );
     finish(&mut child, stdin).await;
-    // Prose quoting the same diagnostic is a real answer.
     let fixture = SessionFixture::new();
     let (mut child, stdin, mut lines) = fixture.start("transport-quoted", false).await;
     let frames = turn_frames(&mut lines).await;
@@ -967,8 +990,6 @@ async fn images_ride_the_send_with_the_text() {
     finish(&mut child, stdin).await;
 }
 
-/// A stop while startup waits out the model-catalog rate limit ends the turn
-/// once, cancelled, without retrying or sending the prompt.
 #[tokio::test]
 async fn a_stop_during_startup_retries_is_not_lost() {
     use tokio::io::AsyncWriteExt;
@@ -999,8 +1020,6 @@ async fn a_stop_during_startup_retries_is_not_lost() {
     assert!(fixture.prompts().is_empty());
 }
 
-/// A stop while the agent is still being created settles the first turn
-/// once, and its prompt never reaches the SDK.
 #[tokio::test]
 async fn a_stop_during_agent_creation_settles_once() {
     use tokio::io::AsyncWriteExt;
@@ -1028,8 +1047,6 @@ async fn a_stop_during_agent_creation_settles_once() {
     assert!(fixture.prompts().is_empty());
 }
 
-/// A send the SDK never answers with a single update ends the turn errored
-/// at the silence bound, whether the send itself or its run went quiet.
 #[tokio::test]
 async fn a_send_with_no_update_at_all_is_abandoned_at_the_bound() {
     for prompt in ["silent", "silent-send"] {
@@ -1051,8 +1068,6 @@ async fn a_send_with_no_update_at_all_is_abandoned_at_the_bound() {
     }
 }
 
-/// A send that comes back after its turn was abandoned is heard no more: the
-/// engine already has the turn's end, and the process stays usable.
 #[tokio::test]
 async fn an_abandoned_send_that_comes_back_late_stays_silent() {
     let fixture = SessionFixture::new();
@@ -1067,7 +1082,6 @@ async fn an_abandoned_send_that_comes_back_late_stays_silent() {
     finish(&mut child, stdin).await;
 }
 
-/// Updates keep a turn alive past the bound: only total silence trips it.
 #[tokio::test]
 async fn a_turn_that_streamed_outlives_the_silence_bound() {
     let fixture = SessionFixture::new();
@@ -1085,7 +1099,6 @@ async fn a_turn_that_streamed_outlives_the_silence_bound() {
     finish(&mut child, stdin).await;
 }
 
-/// Images batched into one send stay under the engine's inline budget.
 #[tokio::test]
 async fn one_send_inlines_images_only_up_to_the_budget() {
     let fixture = SessionFixture::new();

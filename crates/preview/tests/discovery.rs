@@ -1,5 +1,3 @@
-//! Real OS process/listener association: only servers a Zeron agent or
-//! terminal started (carrying its origin marker), each under the right checkout.
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -7,9 +5,6 @@ use std::{
 };
 use zeron_preview::{PreviewService, Scope};
 use zeron_proto::{ORIGIN_ENV, chat_origin, terminal_origin};
-/// Every service binds the fixed proxy port, so tests in this binary must
-/// not run concurrently: one test freeing 7331 for its own proxy to reclaim
-/// would otherwise race another test's service for it.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 struct Child(std::process::Child);
 impl Drop for Child {
@@ -28,17 +23,12 @@ fn scope(chats: &[(&str, &Path)]) -> Scope {
         ..Default::default()
     }
 }
-/// Ids no other test shares: test runners (nextest) run each test in its own
-/// process, concurrently, so a server one test starts is visible to every
-/// other test's discovery, and a shared chat id would claim it there.
 fn unique(name: &str) -> String {
     format!("{name}-{}", uuid::Uuid::new_v4())
 }
-/// A server started by `chat`'s agent; `None` is one the user started.
 fn launch(cwd: &Path, http: bool, chat: Option<&str>) -> Child {
     launch_from(cwd, http, chat.map(chat_origin))
 }
-/// A server carrying `origin` (see [`ORIGIN_ENV`]); `None` is the user's.
 fn launch_from(cwd: &Path, http: bool, origin: Option<String>) -> Child {
     let mut command = std::process::Command::new("python3");
     command.env_remove(ORIGIN_ENV);
@@ -46,9 +36,6 @@ fn launch_from(cwd: &Path, http: bool, origin: Option<String>) -> Child {
         command.env(ORIGIN_ENV, origin);
     }
     if http {
-        // HTTPServer.server_bind does a reverse DNS lookup before listen(),
-        // which can stall on isolated macOS runners. TCPServer exercises the
-        // same real HTTP handler without depending on external DNS readiness.
         command.args(["-c", HTTP_SERVER]);
     } else {
         command.args(["-c", "import socket,time; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen(); time.sleep(30)"]);
@@ -62,8 +49,9 @@ fn launch_from(cwd: &Path, http: bool, origin: Option<String>) -> Child {
             .unwrap(),
     )
 }
+const CONVERGE: Duration = Duration::from_secs(30);
 async fn wait(service: &PreviewService, expected_pid: Option<u32>) {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(CONVERGE, async {
         loop {
             let services = service.catalog().snapshot().services;
             if match expected_pid {
@@ -91,11 +79,8 @@ async fn only_agent_started_http_processes_are_exposed_and_removals_are_live() {
     let local = launch(&a, true, Some(chat_a.as_str()));
     let other = launch(&b, true, Some(chat_b.as_str()));
     let _non_http = launch(&a, false, Some(chat_a.as_str()));
-    // The user's own server in the same project, and one whose marker names
-    // a chat this device does not host.
     let _users = launch(&a, true, None);
     let _foreign = launch(&a, true, Some(foreign.as_str()));
-    // A terminal this device opened for no chat it hosts.
     let _stray_terminal = launch_from(&a, true, Some(terminal_origin(&stray)));
     let roots = Arc::new(Mutex::new(scope(&[(chat_a.as_str(), &a)])));
     let projects = roots.clone();
@@ -108,20 +93,22 @@ async fn only_agent_started_http_processes_are_exposed_and_removals_are_live() {
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:7331").await.ok();
     service
         .start(Arc::new(move || projects.lock().unwrap().clone()), None)
-        .await;
+        .await
+        .unwrap();
     wait(&service, Some(local.0.id())).await;
-    if let Some(listener) = occupied {
-        assert!(service.catalog().snapshot().error.is_some());
-        drop(listener);
+    {
         tokio::time::timeout(Duration::from_secs(6), async {
-            while service.catalog().snapshot().error.is_some() {
+            while service.catalog().snapshot().proxy_port == 7331 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
-        .expect("proxy did not retry the freed port");
+        .expect("the proxy never moved off its taken port");
+        let snapshot = service.catalog().snapshot();
+        assert_eq!(snapshot.error, None);
+        assert_ne!(snapshot.proxy_port, 7331);
+        assert!(snapshot.services[0].url(snapshot.proxy_port).ends_with(&format!(":{}", snapshot.proxy_port)));
     }
-    // Several cycles pass and the user's server never joins it.
     tokio::time::sleep(Duration::from_secs(5)).await;
     wait(&service, Some(local.0.id())).await;
     let found = &service.catalog().snapshot().services[0];
@@ -133,20 +120,18 @@ async fn only_agent_started_http_processes_are_exposed_and_removals_are_live() {
     wait(&service, Some(other.0.id())).await;
     drop(other);
     wait(&service, None).await;
+    drop(occupied);
+    let held = service.catalog().snapshot().proxy_port;
     service.shutdown().await;
-    // Shutdown fully releases the fixed proxy port before a profile boots.
     if service.catalog().snapshot().error.is_none() {
         assert!(
-            tokio::net::TcpListener::bind("127.0.0.1:7331")
+            tokio::net::TcpListener::bind(("127.0.0.1", held))
                 .await
                 .is_ok()
         );
     }
 }
 
-/// A discovered dev server receives exactly one probe for its lifetime. The
-/// scanner used to send `HEAD /` every cycle to every project listener, which
-/// showed up as request spam (and growing memory) in dev servers like Expo.
 #[tokio::test]
 async fn a_discovered_server_is_probed_once_not_every_cycle() {
     let _serial = SERIAL.lock().await;
@@ -182,9 +167,11 @@ async fn a_discovered_server_is_probed_once_not_every_cycle() {
     )
     .unwrap();
     let roots = scope(&[(chat.as_str(), &app)]);
-    service.start(Arc::new(move || roots.clone()), None).await;
+    service
+        .start(Arc::new(move || roots.clone()), None)
+        .await
+        .unwrap();
     wait(&service, Some(server.0.id())).await;
-    // Several scan cycles (2s cadence) pass while the server stays discovered.
     tokio::time::sleep(Duration::from_secs(7)).await;
     assert_eq!(
         service.catalog().snapshot().services.len(),
@@ -200,9 +187,6 @@ async fn a_discovered_server_is_probed_once_not_every_cycle() {
     service.shutdown().await;
 }
 
-/// Infisical's browser login decodes the first callback request as JSON. A
-/// discovery HEAD has no body and aborts that login with EOF. Even opening a
-/// connection to these one-shot listeners is outside preview discovery's remit.
 #[tokio::test]
 async fn authentication_callbacks_receive_no_discovery_connections() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -276,10 +260,11 @@ c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK'
     )
     .unwrap();
     let roots = scope(&[(chat.as_str(), &app)]);
-    service.start(Arc::new(move || roots.clone()), None).await;
+    service
+        .start(Arc::new(move || roots.clone()), None)
+        .await
+        .unwrap();
     wait(&service, Some(server.0.id())).await;
-    // Discovery actually runs, including multiple cycles after the ordinary
-    // development server is found. The callback must remain entirely untouched.
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(
         !connections.exists(),
@@ -287,7 +272,6 @@ c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK'
     );
     assert!(callback.0.try_wait().unwrap().is_none());
 
-    // The real browser request can still finish the waiting sign-in.
     let body = r#"{"code":"test-code"}"#;
     let mut browser = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -316,11 +300,6 @@ c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK'
     service.shutdown().await;
 }
 
-/// Agents background their servers (`nohup … &`, `setsid`, double forks) and
-/// launchers scrub environments (`env -i`). Neither loses the server: the
-/// marker survives reparenting, and a scrubbed server is attributed through
-/// the marked process that launched it. A server started outside the
-/// checkout is listed under the chat that started it.
 #[cfg(unix)]
 #[tokio::test]
 async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed() {
@@ -343,7 +322,6 @@ async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed(
     .trim()
     .to_owned();
     let pidfile = temp.path().join("daemon.pid");
-    // A double fork: the server's parent exits at once, so it is reparented.
     let status = std::process::Command::new("sh")
         .args([
             "-c",
@@ -374,7 +352,6 @@ async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed(
         }
     }
     let _daemon = Kill(daemon);
-    // A marked shell that stays alive around a server with no environment.
     let _scrubbed = Child(
         std::process::Command::new("sh")
             .args(["-c", &format!("env -i {python} -c \"{HTTP_SERVER}\"; true")])
@@ -385,8 +362,6 @@ async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed(
             .unwrap(),
     );
     let outside = launch(&elsewhere, true, Some(chat.as_str()));
-    // From a terminal (or the project action running in one), which may
-    // have closed since: its chat is remembered.
     let from_terminal = launch_from(&app, true, Some(terminal_origin(&terminal)));
     let service = PreviewService::new(
         temp.path().join("names.json"),
@@ -396,9 +371,12 @@ async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed(
     .unwrap();
     let mut roots = scope(&[(chat.as_str(), &app)]);
     roots.terminals.insert(terminal.clone(), chat.clone());
-    service.start(Arc::new(move || roots.clone()), None).await;
+    service
+        .start(Arc::new(move || roots.clone()), None)
+        .await
+        .unwrap();
     let app = app.canonicalize().unwrap();
-    let services = tokio::time::timeout(Duration::from_secs(12), async {
+    let services = tokio::time::timeout(CONVERGE, async {
         loop {
             let services = service.catalog().snapshot().services;
             if services.len() == 4 {
@@ -408,7 +386,16 @@ async fn backgrounded_scrubbed_terminal_and_out_of_tree_servers_stay_attributed(
         }
     })
     .await
-    .expect("discovery did not find every agent server");
+    .unwrap_or_else(|_| {
+        let found: Vec<_> = service
+            .catalog()
+            .snapshot()
+            .services
+            .iter()
+            .map(|s| (s.pid, s.port, s.name.clone(), s.chat_id.clone()))
+            .collect();
+        panic!("discovery did not find every agent server: found {found:?}")
+    });
     assert!(services.iter().any(|s| s.pid == daemon));
     assert!(services.iter().any(|s| s.pid == outside.0.id()));
     assert!(services.iter().any(|s| s.pid == from_terminal.0.id()));

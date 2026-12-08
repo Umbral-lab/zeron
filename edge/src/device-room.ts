@@ -1,33 +1,16 @@
-/**
- * DeviceRoom — one Durable Object per device (design §2, §8): a frame relay
- * for interactive RPC + terminal streams + future HTTP tunnel. The host keeps
- * one outbound wss; clients multiplex over `{streamId, kind, bytes}` frames —
- * a generic byte pipe from day one, transport-agnostic by construction (§8.4:
- * a WebRTC fast path could slot in under the same frames).
- *
- * Frame encoding (binary): uleb128 header-length ‖ UTF-8 JSON header ‖ payload.
- * Header: { s: streamId, k: kind, to?: connId, from?: connId }.
- * - client → DO: DO stamps `from = connId` and forwards to the host socket.
- * - host → DO: must carry `to = connId`; DO strips routing keys and delivers.
- *
- * Also holds small "sidecar" JSON slots the host publishes (repos/branches
- * snapshot for instant new-chat pickers §8.1; capability metadata) so pickers
- * render last-known state while the live RPC happens at confirm time.
- */
 import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_PAGE } from "./device-nudges";
 import { BytesReader, BytesWriter } from "loro-protocol";
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
-import { AUTH_USER_HEADER, type Env } from "./env";
+import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, type Env } from "./env";
+import { isPurged, PURGE_PATH, purgedResponse, wipeRoom } from "./room-purge";
+import { RUNNER_DROP_PATH, admittedRunner, applyDrop, parseDrop, revoked, runnerDroppedKey, type RunnerDrop } from "./runner-revocation";
 
 export interface DeviceFrameHeader {
-  /** Stream id, unique per (connId, logical stream). */
   s: string;
-  /** Stream kind: "rpc" | "term" | ... — opaque to the relay. */
   k: string;
-  /** Routing: host→client target. */
   to?: string;
-  /** Routing: client→host origin (stamped by the relay). */
   from?: string;
+  fromDevice?: string;
 }
 
 export const encodeDeviceFrame = (header: DeviceFrameHeader, payload: Uint8Array): Uint8Array => {
@@ -50,7 +33,8 @@ interface SocketState {
   userId: string;
   role: "host" | "client";
   connId: string;
-  /** Accept time — the liveness floor until the socket's first auto-pong. */
+  callerDevice?: string;
+  runner?: RunnerDrop;
   joinedAt?: number;
   nudgeAck?: boolean;
   nudgeInflight?: string[];
@@ -59,33 +43,10 @@ interface SocketState {
 const HOST_TAG = "host";
 const clientTag = (connId: string) => `client:${connId}`;
 
-/** How long a host socket may go without proving liveness before the relay
- * stops routing to it.
- *
- * A host whose network dies silently (laptop lid, NAT/proxy reaping an idle
- * flow) leaves a socket the runtime still reports as connected: no close
- * event ever fires, so `getWebSockets(HOST_TAG)` keeps returning it and the
- * supersede-on-join `close()` never completes either. Picking `[0]` from that
- * list therefore pinned the room to the OLDEST such corpse — every client
- * frame vanished into it while the live host sat later in the list, and
- * clients hung to their own timeouts because a non-empty host list also
- * suppressed the `host_offline` bounce.
- *
- * Hosts ping every 15s (crates/rpc/src/device_room.rs PING_INTERVAL) and the
- * DO's auto-response stamps a timestamp without waking us, so liveness is free
- * to read. The window is sized for the 30s of older builds still in the fleet
- * — 2.5 of their intervals — so upgrading engines is never a prerequisite. */
 const HOST_LIVENESS_MS = 75_000;
 
-/** Control frames the relay itself emits (kind " relay"). */
-// MUST byte-match packages/rpc device-frames.ts RELAY_KIND — clients compare
-// with ===; a mismatch makes host_offline/host_closed invisible to them.
 const RELAY_KIND = " relay";
 
-/** Nudge frames (§7 cold-chat command delivery): payload `{chatId}` tells the
- * host "this chat's doc has pending commands — open it and drain". Durable:
- * queued in the DO while the host is offline, replayed on its next join, so a
- * command sent to a chat the host hasn't warm-opened is never stranded. */
 export const NUDGE_KIND = "nudge";
 const NUDGE_ACK_KIND = "nudgeAck";
 const CHAT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -118,20 +79,10 @@ export class DeviceRoom implements DurableObject {
     );
   }
 
-  /** The host socket to route to: the freshest one that has proven itself
-   * alive within [`HOST_LIVENESS_MS`]. `undefined` = no live host, which is
-   * what makes clients see `host_offline` instead of hanging on a corpse.
-   *
-   * `exclude` drops the socket a close is being handled for — the runtime
-   * still lists it during `webSocketClose`, and counting it as live would
-   * suppress the very `host_closed` that close is supposed to announce. */
   private liveHost(exclude?: WebSocket): WebSocket | undefined {
     return pickLiveHost(
       this.ctx.getWebSockets(HOST_TAG).map((ws) => ({
         ws,
-        // Auto-pongs are stamped even while hibernating; `joinedAt` covers the
-        // window before a fresh socket's first ping. Sockets attached by an
-        // older deploy have neither and read as ancient — correct: they are.
         lastSeenAt: Math.max(
           this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0,
           (ws.deserializeAttachment() as SocketState | null)?.joinedAt ?? 0
@@ -146,27 +97,34 @@ export class DeviceRoom implements DurableObject {
     const url = new URL(request.url);
     const userId = request.headers.get(AUTH_USER_HEADER);
     if (!userId) return new Response("unauthenticated", { status: 401 });
+    if (isPurged(this.ctx.storage.sql)) return url.pathname === PURGE_PATH ? json({ ok: true }) : purgedResponse();
     const owner = this.getMeta("owner");
+
+    if (url.pathname === PURGE_PATH && request.method === "POST") {
+      if (owner && owner !== userId) return new Response("forbidden", { status: 403 });
+      await wipeRoom(this.ctx);
+      return json({ ok: true });
+    }
 
     if (url.pathname === "/ws") {
       const role = url.searchParams.get("role") === "host" ? "host" : "client";
       if (role === "host") {
-        // The device's own backend claims the room; the claim is the identity
-        // anchor every later client join is checked against.
         if (!owner) this.setMeta("owner", userId);
         else if (owner !== userId) return new Response("forbidden", { status: 403 });
       } else {
         if (!owner || owner !== userId) return new Response("forbidden", { status: 403 });
       }
+      const runner = role === "client" ? admittedRunner(request) : undefined;
+      if (runner && revoked(runner, this.getMeta(runnerDroppedKey(runner.device)))) {
+        return new Response("forbidden", { status: 403 });
+      }
       const connId = url.searchParams.get("connId") ?? crypto.randomUUID();
       const pair = new WebSocketPair();
       if (role === "host") {
-        // One live host socket: close any predecessor (backend restart).
         for (const stale of this.ctx.getWebSockets(HOST_TAG)) {
           try {
             stale.close(4409, "superseded by new host connection");
           } catch {
-            /* already gone */
           }
         }
         this.ctx.acceptWebSocket(pair[1], [HOST_TAG]);
@@ -174,13 +132,36 @@ export class DeviceRoom implements DurableObject {
       } else {
         this.ctx.acceptWebSocket(pair[1], [clientTag(connId)]);
       }
-      const state: SocketState = { userId, role, connId, joinedAt: Date.now(), nudgeAck: url.searchParams.get("nudgeAck") === "1", nudgeInflight: [] };
+      const callerDevice = role === "client" ? request.headers.get(CALLER_DEVICE_HEADER) ?? undefined : undefined;
+      const state: SocketState = {
+        userId,
+        role,
+        connId,
+        ...(callerDevice ? { callerDevice } : {}),
+        ...(runner ? { runner } : {}),
+        joinedAt: Date.now(),
+        nudgeAck: url.searchParams.get("nudgeAck") === "1",
+        nudgeInflight: []
+      };
       pair[1].serializeAttachment(state);
       if (role === "host") this.replayNudges(pair[1]);
-      return new Response(null, { status: 101, webSocket: pair[0] });
+      const headers = callerDevice ? { [CALLER_DEVICE_HEADER]: callerDevice } : undefined;
+      return new Response(null, { status: 101, webSocket: pair[0], headers });
     }
 
-    // Sidecar slots (host-published JSON, e.g. repos snapshot §8.1).
+    if (url.pathname === RUNNER_DROP_PATH && request.method === "POST") {
+      if (owner && owner !== userId) return new Response("forbidden", { status: 403 });
+      const drop = parseDrop(await request.json().catch(() => null));
+      if (!drop) return json({ error: "bad_request" }, 400);
+      const closed = applyDrop(
+        drop,
+        { get: (key) => this.getMeta(key), set: (key, value) => this.setMeta(key, value) },
+        this.ctx.getWebSockets(),
+        (socket) => (socket.deserializeAttachment() as SocketState | null)?.runner
+      );
+      return json({ closed });
+    }
+
     const sidecar = url.pathname.match(/^\/sidecar\/([a-z0-9-]{1,64})$/);
     if (sidecar) {
       const name = sidecar[1]!;
@@ -197,28 +178,18 @@ export class DeviceRoom implements DurableObject {
 
     if (url.pathname === "/status" && request.method === "GET") {
       if (!owner || owner !== userId) return json({ error: "forbidden" }, owner ? 403 : 404);
-      // `hostSockets` counts corpses too — the gap between it and
-      // `hostConnected` is the only externally visible signal that a device's
-      // room is accumulating silently-dead host sockets.
       return json({
         hostConnected: this.liveHost() !== undefined,
         hostSockets: this.ctx.getWebSockets(HOST_TAG).length
       });
     }
 
-    // Internal only (CloudAccount; index.ts forwards just /ws, /sidecar,
-    // /status and /nudge): a Cloud session device belongs to its user from
-    // the moment the edge mints it, so a send made while its machine is
-    // still booting queues here instead of 404ing on an unclaimed room.
     if (url.pathname === "/claim" && request.method === "POST") {
       if (!owner) this.setMeta("owner", userId);
       else if (owner !== userId) return json({ error: "forbidden" }, 403);
       return json({ ok: true });
     }
 
-    // Durable command nudge (§7). Any authenticated device of the owner may
-    // nudge; the payload is only a chat id — the host validates against its
-    // own doc before executing anything.
     if (url.pathname === "/nudge" && request.method === "POST") {
       if (!owner || owner !== userId) return json({ error: "forbidden" }, owner ? 403 : 404);
       const body = (await request.json().catch(() => null)) as { chatId?: string } | null;
@@ -254,8 +225,9 @@ export class DeviceRoom implements DurableObject {
   }
 
   async alarm(): Promise<void> {
+    if (isPurged(this.ctx.storage.sql)) return;
     const host = this.liveHost();
-    if (!host) return; // Next join replays durable receipts.
+    if (!host) return;
     const state = host.deserializeAttachment() as SocketState;
     state.nudgeInflight = [];
     host.serializeAttachment(state);
@@ -263,7 +235,7 @@ export class DeviceRoom implements DurableObject {
   }
 
   webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): void {
-    if (typeof message === "string") return; // ping/pong auto-response
+    if (typeof message === "string") return;
     const state = ws.deserializeAttachment() as SocketState;
     let frame: { header: DeviceFrameHeader; payload: Uint8Array };
     try {
@@ -275,12 +247,14 @@ export class DeviceRoom implements DurableObject {
     if (state.role === "client") {
       const host = this.liveHost();
       if (!host) {
-        // Host offline: bounce a relay-level error so the client can surface
-        // "device is asleep" instead of hanging.
         this.deliver(ws, { s: frame.header.s, k: RELAY_KIND }, encodeRelayError("host_offline"));
         return;
       }
-      this.deliver(host, { s: frame.header.s, k: frame.header.k, from: state.connId }, frame.payload);
+      this.deliver(
+        host,
+        { s: frame.header.s, k: frame.header.k, from: state.connId, ...(state.callerDevice ? { fromDevice: state.callerDevice } : {}) },
+        frame.payload
+      );
       return;
     }
     if (frame.header.k === NUDGE_ACK_KIND && state.nudgeAck) {
@@ -292,10 +266,9 @@ export class DeviceRoom implements DurableObject {
           ws.serializeAttachment(state);
           this.replayNudges(ws);
         }
-      } catch { /* malformed ACK cannot retire work */ }
+      } catch { }
       return;
     }
-    // Host frame: route by `to`.
     const to = frame.header.to;
     if (!to) return;
     const target = this.ctx.getWebSockets(clientTag(to))[0];
@@ -310,19 +283,13 @@ export class DeviceRoom implements DurableObject {
     const state = ws.deserializeAttachment() as SocketState | null;
     if (!state) return;
     if (state.role === "client") {
-      // Tell the host so it can tear down any per-client streams (ptys etc.).
       const host = this.liveHost();
       if (host) {
         this.deliver(host, { s: "", k: RELAY_KIND, from: state.connId }, encodeRelayError("client_closed"));
       }
       return;
     }
-    // A host socket went away. Only tear the clients' links down when NO live
-    // host is left: a superseded predecessor closing (or a corpse the runtime
-    // finally reaps) must not knock clients off the successor that already
-    // replaced it.
     if (this.liveHost(ws)) return;
-    // Host went away: notify every client.
     for (const client of this.ctx.getWebSockets()) {
       const cs = client.deserializeAttachment() as SocketState | null;
       if (cs?.role !== "client") continue;
@@ -338,17 +305,10 @@ export class DeviceRoom implements DurableObject {
     try {
       ws.send(encodeDeviceFrame(header, payload));
     } catch {
-      /* stale socket */
     }
   }
 }
 
-/** Freshest host socket that has proven itself alive inside the liveness
- * window, or `undefined` when every candidate is stale (or there are none).
- * `exclude` skips a socket whose close is being handled — the runtime still
- * lists it there, and counting it as live would suppress the `host_closed`
- * that close exists to announce. Pure so the routing rule is testable without
- * a DO. */
 export const pickLiveHost = <T>(
   hosts: ReadonlyArray<{ ws: T; lastSeenAt: number }>,
   now: number,

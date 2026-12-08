@@ -1,7 +1,3 @@
-//! Auth service tests: dev mode, and the WorkOS flows (headless paste-code exchange,
-//! loopback callback, refresh rotation + revocation, org onboarding) against a stub
-//! edge HTTP server on a plain tokio TcpListener.
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,10 +7,6 @@ use tokio::net::TcpListener;
 
 use zeron_engine::{Auth, AuthConfig, AuthState};
 use zeron_rpc::{TokenError, TokenSource};
-
-// ---------------------------------------------------------------------------
-// Fake JWTs
-// ---------------------------------------------------------------------------
 
 fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -38,7 +30,6 @@ fn base64url(bytes: &[u8]) -> String {
     out
 }
 
-/// An unsigned JWT with the claims the engine reads (`exp`/`iat` for TTL, `org_id`).
 fn fake_jwt(ttl_secs: i64, org_id: Option<&str>) -> String {
     let mut claims = serde_json::json!({ "sub": "user_1", "iat": 1_000, "exp": 1_000 + ttl_secs });
     if let Some(org) = org_id {
@@ -46,10 +37,6 @@ fn fake_jwt(ttl_secs: i64, org_id: Option<&str>) -> String {
     }
     format!("e30.{}.sig", base64url(claims.to_string().as_bytes()))
 }
-
-// ---------------------------------------------------------------------------
-// Stub edge server
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct StubState {
@@ -63,12 +50,11 @@ struct StubState {
     block_refresh: AtomicBool,
     refresh_started: tokio::sync::Notify,
     release_refresh: tokio::sync::Notify,
-    /// Refresh tokens seen by /auth/refresh, in order.
     refresh_tokens: Mutex<Vec<String>>,
-    /// TTL (seconds) for minted access tokens.
     token_ttl: AtomicUsize,
-    /// org_id claim for exchange-minted tokens ("" = none).
     exchange_org: Mutex<String>,
+    create_org_conflict: Mutex<String>,
+    plugin_keys: Mutex<Vec<serde_json::Value>>,
 }
 
 struct StubEdge {
@@ -186,6 +172,7 @@ async fn handle(mut stream: tokio::net::TcpStream, state: Arc<StubState>) {
                           "firstName": "Wing", "lastName": "Test" },
                 "accessToken": token,
                 "refreshToken": format!("refresh-{n}"),
+                "stepUp": { "token": format!("ticket-{n}"), "expiresAt": 0 },
             });
             respond(&mut stream, "200 OK", &response.to_string()).await;
         }
@@ -238,15 +225,24 @@ async fn handle(mut stream: tokio::net::TcpStream, state: Arc<StubState>) {
             .await;
         }
         ("POST", "/auth/orgs") => {
-            respond(&mut stream, "200 OK", r#"{"organizationId":"org_new"}"#).await;
+            let conflict = state.create_org_conflict.lock().expect("lock").clone();
+            if conflict.is_empty() {
+                respond(&mut stream, "200 OK", r#"{"organizationId":"org_new"}"#).await;
+            } else {
+                respond(&mut stream, "409 Conflict", &conflict).await;
+            }
+        }
+        ("POST", "/plugin-keys") => {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            state.plugin_keys.lock().expect("lock").push(parsed);
+            respond(&mut stream, "200 OK", r#"{"ok":true}"#).await;
+        }
+        ("GET", "/plugin-keys") => {
+            respond(&mut stream, "200 OK", r#"{"keys":[],"now":1}"#).await;
         }
         _ => respond(&mut stream, "404 Not Found", r#"{"error":"not_found"}"#).await,
     }
 }
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn workos_config(edge_url: &str, data_dir: &std::path::Path) -> AuthConfig {
     let mut config = AuthConfig::new(edge_url, data_dir);
@@ -280,10 +276,6 @@ async fn wait_for<T: Clone + PartialEq>(
     .expect("state reached in time");
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn dev_mode_is_signed_in_with_configured_bearer() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -294,11 +286,63 @@ async fn dev_mode_is_signed_in_with_configured_bearer() {
     assert!(!auth.loaded_workos_session());
     assert!(matches!(auth.state(), AuthState::SignedIn { user, .. } if user.id == "wing-dev"));
     assert_eq!(auth.access_token().await.as_deref(), Ok("wing-dev"));
-    // Dev sign-in mirrors the TS service: a no-op URL, CompleteSignIn accepted.
     assert_eq!(auth.start_sign_in().await.expect("dev sign-in"), "");
     auth.complete_sign_in("whatever")
         .await
         .expect("dev complete is a no-op");
+}
+
+#[tokio::test]
+async fn a_fresh_ticket_is_used_before_the_sign_in_is_announced() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    let seen: Arc<Mutex<Vec<(String, AuthState, Option<String>, bool)>>> = Arc::default();
+    let (record, probe) = (seen.clone(), auth.clone());
+    auth.on_fresh_ticket(Arc::new(move |user: String| {
+        let (record, probe) = (record.clone(), probe.clone());
+        Box::pin(async move {
+            let bearer = probe.access_token().await.is_ok();
+            record.lock().unwrap().push((user, probe.state(), probe.step_up(), bearer));
+        })
+    }));
+    let url = auth.start_headless_sign_in();
+    let state = query_param(&url, "state").expect("state param");
+    auth.complete_sign_in(&format!("{state}.code123")).await.expect("sign-in");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let (user, state_then, ticket, bearer) = &seen[0];
+    assert_eq!(user, "user_1");
+    assert_eq!(*state_then, AuthState::SignedOut, "not announced yet");
+    assert_eq!(ticket.as_deref(), Some("ticket-1"));
+    assert!(bearer);
+    assert!(matches!(auth.state(), AuthState::NeedsOrganization { .. }), "announced after");
+}
+
+#[tokio::test]
+async fn a_local_engine_registers_its_signing_key_with_the_sign_ins_ticket() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("device-id"), "device-local").unwrap();
+    let core = zeron_engine::EngineCore::assemble(
+        dir.path(),
+        Arc::new(zeron_engine::HarnessRegistry::new()),
+        zeron_engine::HarnessId::Mock,
+        None,
+    )
+    .expect("a local engine");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    core.set_auth(auth.clone());
+    let url = auth.start_headless_sign_in();
+    let state = query_param(&url, "state").expect("state param");
+    auth.complete_sign_in(&format!("{state}.code123")).await.expect("sign-in");
+    let registered = edge.state.plugin_keys.lock().unwrap().clone();
+    assert_eq!(registered.len(), 1, "{registered:?}");
+    assert_eq!(registered[0]["stepUp"], "ticket-1");
+    assert_eq!(registered[0]["deviceId"], "device-local");
+    let registration: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("plugin-signing-key.json")).unwrap()).unwrap();
+    assert_eq!((registration["registered_for"].as_str(), registration["key"].clone()), (Some("user_1"), registered[0]["key"].clone()));
 }
 
 #[tokio::test]
@@ -328,11 +372,8 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
     );
     let state = query_param(&url, "state").expect("state param");
 
-    // A code minted for someone else's flow (unknown state) is rejected — CSRF check.
     assert!(auth.complete_sign_in("bogus-state.code123").await.is_err());
 
-    // The real paste: `state.code`. The exchange-minted token carries no org claim, so
-    // the session lands in NeedsOrganization (the org gate).
     auth.complete_sign_in(&format!("{state}.code123"))
         .await
         .expect("paste-code sign-in");
@@ -345,7 +386,6 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
         matches!(auth.state(), AuthState::NeedsOrganization { user } if user.email == "w@example.com")
     );
 
-    // Session persisted 0600 with the exchange's refresh token.
     let session_file = dir.path().join("session.json");
     let raw = std::fs::read_to_string(&session_file).expect("session persisted");
     assert!(raw.contains("refresh-1"));
@@ -359,8 +399,6 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
         assert_eq!(mode & 0o777, 0o600, "session file must be private");
     }
 
-    // Org onboarding: list, then select — an org-scoped refresh; state follows the
-    // returned token's org claim.
     let orgs = auth.list_orgs().await.expect("list orgs");
     assert_eq!(orgs.len(), 1);
     assert_eq!(orgs[0].organization_id, "org_1");
@@ -384,23 +422,51 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
         Some("refresh-1"),
         "org refresh presents the stored refresh token"
     );
-    // Rotation persisted.
     let raw = std::fs::read_to_string(&session_file).expect("session persisted");
     assert!(
         raw.contains("rotated-1"),
         "rotated refresh token stored: {raw}"
     );
 
-    // Sign-out clears state and removes the persisted session.
     auth.sign_out();
     assert_eq!(auth.state(), AuthState::SignedOut);
     assert!(!session_file.exists());
 }
 
 #[tokio::test]
+async fn creating_a_second_org_continues_in_the_first() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    let url = auth.start_headless_sign_in();
+    let state = query_param(&url, "state").expect("state");
+    auth.complete_sign_in(&format!("{state}.codeX"))
+        .await
+        .expect("sign in");
+    assert!(matches!(auth.state(), AuthState::NeedsOrganization { .. }));
+
+    *edge.state.create_org_conflict.lock().expect("lock") =
+        r#"{"error":"org_exists","organizationId":null}"#.into();
+    let pending = auth.create_org("Acme").await.expect_err("in flight");
+    assert!(
+        pending.to_string().contains("still being created"),
+        "{pending}"
+    );
+    assert!(matches!(auth.state(), AuthState::NeedsOrganization { .. }));
+
+    *edge.state.create_org_conflict.lock().expect("lock") =
+        r#"{"error":"org_exists","organizationId":"org_mine"}"#.into();
+    auth.create_org("Acme again")
+        .await
+        .expect("lands in the existing org");
+    assert!(
+        matches!(auth.state(), AuthState::SignedIn { org_id: Some(org), .. } if org == "org_mine")
+    );
+}
+
+#[tokio::test]
 async fn short_lived_tokens_refresh_on_demand() {
     let edge = StubEdge::start().await;
-    // Tokens live 20s < the 30s slack → every access_token() call refreshes.
     edge.state.token_ttl.store(20, Ordering::SeqCst);
     *edge.state.exchange_org.lock().expect("lock") = "org_1".into();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -426,7 +492,6 @@ async fn short_lived_tokens_refresh_on_demand() {
         "still under slack → refreshed"
     );
     assert_eq!(first, second, "same claims → same fake token bytes");
-    // Rotated refresh tokens are chained: refresh N presents rotation N-1's token.
     let seen = edge.state.refresh_tokens.lock().expect("lock").clone();
     assert_eq!(seen, vec!["refresh-1".to_string(), "rotated-1".to_string()]);
 }
@@ -435,7 +500,6 @@ async fn short_lived_tokens_refresh_on_demand() {
 async fn revoked_refresh_token_signs_out() {
     let edge = StubEdge::start().await;
     let dir = tempfile::tempdir().expect("tempdir");
-    // A persisted session whose refresh token the edge rejects with a definitive 4xx.
     std::fs::write(
         dir.path().join("session.json"),
         r#"{"refreshToken":"dead","user":{"id":"user_1","email":"w@example.com"},"orgId":"org_1"}"#,
@@ -448,7 +512,6 @@ async fn revoked_refresh_token_signs_out() {
     );
     assert!(auth.loaded_workos_session());
 
-    // The refresh is doomed → the session degrades to SignedOut and the file is gone.
     assert_eq!(auth.access_token().await, Err(TokenError::SignedOut));
     assert_eq!(auth.state(), AuthState::SignedOut);
     assert!(
@@ -748,15 +811,12 @@ async fn loopback_callback_completes_headed_sign_in() {
     let state = query_param(&url, "state").expect("state");
     let callback: String = redirect.replace("%3A", ":").replace("%2F", "/");
 
-    // A wrong/expired state is rejected without touching the exchange endpoint.
     let bad = reqwest::get(format!("{callback}?code=abc&state=wrong"))
         .await
         .expect("bad cb");
     assert_eq!(bad.status().as_u16(), 400);
     assert_eq!(edge.state.exchanges.load(Ordering::SeqCst), 0);
 
-    // The browser hits the loopback callback → the engine exchanges the code with the
-    // edge and the session lands org-scoped.
     let ok = reqwest::get(format!("{callback}?code=abc&state={state}"))
         .await
         .expect("cb");
@@ -767,6 +827,95 @@ async fn loopback_callback_completes_headed_sign_in() {
     assert!(
         matches!(auth.state(), AuthState::SignedIn { org_id: Some(org), user } if org == "org_1" && user.name.as_deref() == Some("Wing Test"))
     );
+}
+
+#[tokio::test]
+async fn sign_in_options_shape_the_authorize_url() {
+    use zeron_engine::{ScreenHint, SignInOptions};
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+
+    let plain = auth.start_sign_in().await.expect("authorize url");
+    assert_eq!(query_param(&plain, "screen_hint"), None);
+    assert_eq!(query_param(&plain, "max_age"), None);
+
+    let create = auth
+        .start_sign_in_with(SignInOptions {
+            screen_hint: Some(ScreenHint::SignUp),
+            fresh: true,
+        })
+        .await
+        .expect("sign-up url");
+    assert_eq!(
+        query_param(&create, "screen_hint").as_deref(),
+        Some("sign-up")
+    );
+    assert_eq!(query_param(&create, "max_age").as_deref(), Some("0"));
+    assert!(query_param(&create, "state").is_some());
+
+    let existing = auth
+        .start_sign_in_with(SignInOptions {
+            screen_hint: Some(ScreenHint::SignIn),
+            fresh: false,
+        })
+        .await
+        .expect("sign-in url");
+    assert_eq!(
+        query_param(&existing, "screen_hint").as_deref(),
+        Some("sign-in")
+    );
+    assert_eq!(query_param(&existing, "max_age"), None);
+
+    let parsed: SignInOptions =
+        serde_json::from_value(serde_json::json!({ "screenHint": "sign-up", "fresh": true }))
+            .expect("params");
+    assert_eq!(
+        parsed,
+        SignInOptions {
+            screen_hint: Some(ScreenHint::SignUp),
+            fresh: true
+        }
+    );
+    let empty: SignInOptions = serde_json::from_value(serde_json::json!({})).expect("empty");
+    assert_eq!(empty, SignInOptions::default());
+}
+
+#[tokio::test]
+async fn access_token_with_expiry_hands_out_the_session_bearer() {
+    let edge = StubEdge::start().await;
+    *edge.state.exchange_org.lock().expect("lock") = "org_1".into();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+
+    assert!(matches!(
+        auth.access_token_with_expiry().await,
+        Err(TokenError::SignedOut)
+    ));
+
+    let url = auth.start_sign_in().await.expect("authorize url");
+    let callback = query_param(&url, "redirect_uri")
+        .expect("redirect")
+        .replace("%3A", ":")
+        .replace("%2F", "/");
+    let state = query_param(&url, "state").expect("state");
+    let ok = reqwest::get(format!("{callback}?code=abc&state={state}"))
+        .await
+        .expect("cb");
+    assert_eq!(ok.status().as_u16(), 200);
+    let mut state_rx = auth.watch_state();
+    wait_for(&mut state_rx, |s| s.is_signed_in()).await;
+
+    let (token, expires_at) = auth.access_token_with_expiry().await.expect("bearer");
+    assert_eq!(token, fake_jwt(3600, Some("org_1")));
+    assert_eq!(expires_at, Some(4600));
+    assert_eq!(edge.state.refreshes.load(Ordering::SeqCst), 0);
+
+    auth.sign_out();
+    assert!(matches!(
+        auth.access_token_with_expiry().await,
+        Err(TokenError::SignedOut)
+    ));
 }
 
 #[tokio::test]
@@ -817,7 +966,6 @@ async fn sign_out_invalidates_pending_and_in_flight_oauth_callbacks() {
 
 #[tokio::test]
 async fn detect_probes_edge_dev_mode() {
-    // A stub that reports auth:"dev" forces dev mode even with a client id configured.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let task = tokio::spawn(async move {
