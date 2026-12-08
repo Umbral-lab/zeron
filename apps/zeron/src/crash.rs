@@ -73,17 +73,28 @@ impl ErrorDedupRing {
     }
 }
 
+/// Crash and error reports go to the edge (`{edge}/telemetry/errors`) only
+/// with consent: `ZERON_ERROR_REPORTING=1` (also `true` or `yes`).
+/// `ZERON_DISABLE_ERROR_REPORTING` still turns reporting off. Without consent
+/// nothing is spooled, so nothing is sent at a later start either.
 fn reporting_disabled() -> bool {
     if cfg!(test) {
         return true;
     }
-    matches!(
-        std::env::var("ZERON_DISABLE_ERROR_REPORTING")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    reporting_disabled_by(
+        std::env::var("ZERON_ERROR_REPORTING").ok().as_deref(),
+        std::env::var("ZERON_DISABLE_ERROR_REPORTING").ok().as_deref(),
     )
+}
+
+fn reporting_disabled_by(consent: Option<&str>, disable: Option<&str>) -> bool {
+    let yes = |value: Option<&str>| {
+        matches!(
+            value.map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "YES")
+        )
+    };
+    !yes(consent) || yes(disable)
 }
 
 fn detect_engine_source(data_dir: &Path) -> &'static str {
@@ -532,6 +543,18 @@ fn scrub_secret_prefix(input: &str, prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reporting_needs_consent_and_the_disable_switch_still_wins() {
+        assert!(reporting_disabled_by(None, None), "default is off");
+        for refused in ["", "0", "false", "no", "on"] {
+            assert!(reporting_disabled_by(Some(refused), None), "{refused:?}");
+        }
+        for granted in ["1", "true", "TRUE", "yes", " YES "] {
+            assert!(!reporting_disabled_by(Some(granted), None), "{granted:?}");
+            assert!(reporting_disabled_by(Some(granted), Some("1")), "{granted:?}");
+        }
+    }
 
     #[test]
     fn scrubs_paths_and_tokens() {

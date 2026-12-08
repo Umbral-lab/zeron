@@ -19,11 +19,13 @@ const CAPTURED_ENV: &[&str] = &[
     "ZERON_HARNESS",
     "ZERON_DEVICE_NAME",
     "RUST_LOG",
-    // Background-consent switches (docs/reference/updates.md): both are
-    // opt-in and read at engine assembly, so a service installed without
-    // them stays default-off exactly like a shell run without them.
+    // Background-consent switches (docs/reference/updates.md): all are
+    // opt-in and read at engine start, so a service installed without them
+    // stays default-off exactly like a shell run without them.
     "ZERON_UPDATE_CHECKS",
     "ZERON_AGENT_DISCOVERY",
+    "ZERON_ERROR_REPORTING",
+    "ZERON_DISABLE_ERROR_REPORTING",
 ];
 
 pub fn install(data_dir: &Path) -> anyhow::Result<()> {
@@ -374,8 +376,14 @@ mod tests {
         // service runs. The whitelist must carry them (only when set —
         // captured_env filters unset keys), and an install that had them in
         // the shell must see them as Environment lines in the unit.
-        assert!(CAPTURED_ENV.contains(&"ZERON_UPDATE_CHECKS"));
-        assert!(CAPTURED_ENV.contains(&"ZERON_AGENT_DISCOVERY"));
+        for switch in [
+            "ZERON_UPDATE_CHECKS",
+            "ZERON_AGENT_DISCOVERY",
+            "ZERON_ERROR_REPORTING",
+            "ZERON_DISABLE_ERROR_REPORTING",
+        ] {
+            assert!(CAPTURED_ENV.contains(&switch), "{switch}");
+        }
         let unit = render_systemd_unit(
             Path::new("/usr/local/bin/zeron"),
             &[
